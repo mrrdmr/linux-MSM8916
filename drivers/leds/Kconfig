@@ -959,6 +959,14 @@ config LEDS_ACER_A500
 	  This option enables support for the Power Button LED of
 	  Acer Iconia Tab A500.
 
+config LEDS_PM8916_MPP
+	tristate "Qualcomm PM8916 MPP current sink LED"
+	depends on LEDS_CLASS && OF
+	help
+	  This driver exposes a PM8916 MPP current-sink pin as an LED class
+	  device, with the vendor's 5..40 mA manual brightness range.  It is
+	  used for the LCD backlight on MSM8916 MiFi boards.
+
 source "drivers/leds/blink/Kconfig"
 
 comment "Flash and Torch LED drivers"

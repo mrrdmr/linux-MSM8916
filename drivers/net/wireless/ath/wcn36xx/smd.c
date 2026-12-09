@@ -20,6 +20,7 @@
 #include <linux/etherdevice.h>
 #include <linux/firmware.h>
 #include <linux/bitops.h>
+#include <linux/delay.h>
 #include <linux/rpmsg.h>
 #include "smd.h"
 #include "firmware.h"
@@ -34,6 +35,34 @@ struct wcn36xx_cfg_val {
 	.cfg_id = WCN36XX_HAL_CFG_ ## id, \
 	.value = val \
 }
+
+/*
+ * Firmware rate-adaptation start rate, sent as
+ * ENABLE_DYNAMIC_RA_START_RATE when the MAC starts.  135 (MCS 7) is the
+ * WCN3620 default after the PMF throughput A/B; the generic table's 133
+ * (MCS 5) held the AP at MCS 1 when PMF blocked ADDBA.  The 3680 table has
+ * its own tuned value and is never overridden.  -1 keeps the table value.
+ */
+static int ra_start_rate = 135;
+module_param(ra_start_rate, int, 0644);
+MODULE_PARM_DESC(ra_start_rate,
+		 "WCN3620 RA start rate (-1 keeps the table value, default 135)");
+
+/*
+ * TX power control (cfg 64) and closed-loop power control (cfg 75), both 1 in
+ * the shipped tables.  A WCN3620 AP can lose its link under sustained traffic
+ * and the two knobs are the remaining A/B; until now trying 0 meant editing a
+ * table entry and rebuilding the kmod.  -1 keeps the table value.
+ */
+static int tx_pwr_ctrl = -1;
+module_param(tx_pwr_ctrl, int, 0644);
+MODULE_PARM_DESC(tx_pwr_ctrl,
+		 "TX power control, cfg 64 (-1 = table value)");
+
+static int enable_close_loop = -1;
+module_param(enable_close_loop, int, 0644);
+MODULE_PARM_DESC(enable_close_loop,
+		 "Closed-loop power control, cfg 75 (-1 = table value)");
 
 static struct wcn36xx_cfg_val wcn36xx_cfg_vals[] = {
 	WCN36XX_CFG_VAL(CURRENT_TX_ANTENNA, 1),
@@ -427,6 +456,12 @@ static int wcn36xx_smd_send_and_wait(struct wcn36xx *wcn, size_t len)
 		(struct wcn36xx_hal_msg_header *)wcn->hal_buf;
 	u16 req_type = hdr->msg_type;
 
+	/* After a WCNSS crash every teardown command would wait the full
+	 * timeout; one is enough to know nobody will answer.
+	 */
+	if (wcn->fw_dead)
+		return -ETIME;
+
 	wcn36xx_dbg_dump(WCN36XX_DBG_SMD_DUMP, "HAL >>> ", wcn->hal_buf, len);
 
 	init_completion(&wcn->hal_rsp_compl);
@@ -440,6 +475,8 @@ static int wcn36xx_smd_send_and_wait(struct wcn36xx *wcn, size_t len)
 		msecs_to_jiffies(HAL_MSG_TIMEOUT)) <= 0) {
 		wcn36xx_err("Timeout! No SMD response to req %d in %dms\n",
 			    req_type, HAL_MSG_TIMEOUT);
+		if (READ_ONCE(wcn->removing))
+			wcn->fw_dead = true;
 		ret = -ETIME;
 		goto out;
 	}
@@ -637,9 +674,32 @@ int wcn36xx_smd_start(struct wcn36xx *wcn)
 		cfg_elements = ARRAY_SIZE(wcn36xx_cfg_vals);
 	}
 
+	wcn36xx_info("rf_id 0x%x, %s cfg table (%d entries), ra_start_rate override %d\n",
+		     wcn->rf_id,
+		     wcn->rf_id == RF_IRIS_WCN3680 ? "wcn3680" : "generic",
+		     cfg_elements, ra_start_rate);
+
+	if (tx_pwr_ctrl >= 0 || enable_close_loop >= 0)
+		wcn36xx_info("cfg override: tx_pwr_ctrl %d, enable_close_loop %d\n",
+			     tx_pwr_ctrl, enable_close_loop);
+
 	for (i = 0; i < cfg_elements; i++) {
-		ret = put_cfg_tlv_u32(wcn, &len, cfg_vals[i].cfg_id,
-				      cfg_vals[i].value);
+		u32 value = cfg_vals[i].value;
+
+		if (ra_start_rate >= 0 &&
+		    wcn->rf_id != RF_IRIS_WCN3680 &&
+		    cfg_vals[i].cfg_id == WCN36XX_HAL_CFG_ENABLE_DYNAMIC_RA_START_RATE)
+			value = ra_start_rate;
+
+		if (tx_pwr_ctrl >= 0 &&
+		    cfg_vals[i].cfg_id == WCN36XX_HAL_CFG_TX_PWR_CTRL_ENABLE)
+			value = tx_pwr_ctrl;
+
+		if (enable_close_loop >= 0 &&
+		    cfg_vals[i].cfg_id == WCN36XX_HAL_CFG_ENABLE_CLOSE_LOOP)
+			value = enable_close_loop;
+
+		ret = put_cfg_tlv_u32(wcn, &len, cfg_vals[i].cfg_id, value);
 		if (ret)
 			goto out;
 	}
@@ -1910,35 +1970,60 @@ out:
 	return ret;
 }
 
+#define WCN36XX_DELETE_BSS_TRIES	2
+
 int wcn36xx_smd_delete_bss(struct wcn36xx *wcn, struct ieee80211_vif *vif)
 {
 	struct wcn36xx_hal_delete_bss_req_msg msg_body;
 	struct wcn36xx_vif *vif_priv = wcn36xx_vif_to_priv(vif);
-	int ret = 0;
+	int ret = 0, i;
 
 	mutex_lock(&wcn->hal_mutex);
 
 	if (vif_priv->bss_index == WCN36XX_HAL_BSS_INVALID_IDX)
 		goto out;
 
-	INIT_HAL_MSG(msg_body, WCN36XX_HAL_DELETE_BSS_REQ);
+	/*
+	 * The firmware has WCN36XX_HAL_NUM_BSSID (2) BSS slots and an AP+STA
+	 * setup uses both, so a refused DELETE_BSS leaves the station's only
+	 * slot holding its old key: the next CONFIG_BSS reuses that slot, the
+	 * new key cannot be installed, and the 4-way handshake times out.  The
+	 * station then associates but never carries data, and only a driver
+	 * reload clears it (observed 2026-11-05: status 5 on every reconnect,
+	 * 29 handshake timeouts over 9 minutes).
+	 *
+	 * Status 5 is MEM_FAIL, so the failure may be transient.  Retry once;
+	 * if it still fails the handle is dropped anyway.  A DELETE_BSS that
+	 * the firmware did not acknowledge leaves an index we cannot trust, and
+	 * reusing it only produces more bogus statuses (16 on RMV_BSSKEY, 7 on
+	 * DEL_STA_SELF) while the next CONFIG_BSS allocates a fresh slot.
+	 */
+	for (i = 0; i < WCN36XX_DELETE_BSS_TRIES; i++) {
+		INIT_HAL_MSG(msg_body, WCN36XX_HAL_DELETE_BSS_REQ);
 
-	msg_body.bss_index = vif_priv->bss_index;
+		msg_body.bss_index = vif_priv->bss_index;
 
-	PREPARE_HAL_BUF(wcn->hal_buf, msg_body);
+		PREPARE_HAL_BUF(wcn->hal_buf, msg_body);
 
-	wcn36xx_dbg(WCN36XX_DBG_HAL, "hal delete bss %d\n", msg_body.bss_index);
+		wcn36xx_dbg(WCN36XX_DBG_HAL, "hal delete bss %d (try %d)\n",
+			    msg_body.bss_index, i + 1);
 
-	ret = wcn36xx_smd_send_and_wait(wcn, msg_body.header.len);
-	if (ret) {
-		wcn36xx_err("Sending hal_delete_bss failed\n");
-		goto out;
+		ret = wcn36xx_smd_send_and_wait(wcn, msg_body.header.len);
+		if (ret) {
+			wcn36xx_err("Sending hal_delete_bss failed\n");
+			goto out;
+		}
+		ret = wcn36xx_smd_rsp_status_check(wcn->hal_buf, wcn->hal_rsp_len);
+		if (!ret)
+			break;
+
+		if (i + 1 < WCN36XX_DELETE_BSS_TRIES)
+			msleep(20);
 	}
-	ret = wcn36xx_smd_rsp_status_check(wcn->hal_buf, wcn->hal_rsp_len);
-	if (ret) {
-		wcn36xx_err("hal_delete_bss response failed err=%d\n", ret);
-		goto out;
-	}
+
+	if (ret)
+		wcn36xx_warn("hal_delete_bss %d failed err=%d; dropping the handle\n",
+			     vif_priv->bss_index, ret);
 
 	vif_priv->bss_index = WCN36XX_HAL_BSS_INVALID_IDX;
 out:
@@ -2745,7 +2830,19 @@ static int wcn36xx_smd_hw_scan_ind(struct wcn36xx *wcn, void *buf, size_t len)
 		scan_info.aborted = true;
 		fallthrough;
 	case WCN36XX_HAL_SCAN_IND_COMPLETED:
+		cancel_delayed_work(&wcn->scan_timeout);
 		mutex_lock(&wcn->scan_lock);
+		/*
+		 * The scan may already have been completed for us.  The watchdog
+		 * above aborts a scan the firmware never answers, and the firmware
+		 * can still deliver its indication afterwards.  Completing that
+		 * second time would report the end of a scan mac80211 no longer has
+		 * (WARN_ON in __ieee80211_scan_completed).
+		 */
+		if (!wcn->scan_req) {
+			mutex_unlock(&wcn->scan_lock);
+			break;
+		}
 		wcn->scan_req = NULL;
 		if (wcn->scan_aborted)
 			scan_info.aborted = true;
@@ -3305,6 +3402,43 @@ out:
 	return ret;
 }
 
+int wcn36xx_smd_set_thermal_mitigation(struct wcn36xx *wcn, u8 level)
+{
+	struct set_thermal_mitigation_req_msg msg_body;
+	int ret;
+
+	if (level > HAL_THERMAL_MITIGATION_LEVEL_4)
+		return -EINVAL;
+
+	mutex_lock(&wcn->hal_mutex);
+	INIT_HAL_MSG(msg_body, WCN36XX_HAL_SET_THERMAL_MITIGATION_REQ);
+
+	/*
+	 * MODE_1 disables TX AMPDU aggregation and reduces transmit power.
+	 * MODE_2 is not supported by the firmware.
+	 */
+	msg_body.mode = HAL_THERMAL_MITIGATION_MODE_1;
+	msg_body.level = (enum wcn36xx_hal_thermal_mitigation_level_type)level;
+
+	PREPARE_HAL_BUF(wcn->hal_buf, msg_body);
+
+	wcn36xx_dbg(WCN36XX_DBG_HAL, "hal thermal mitigation level %d\n", level);
+
+	ret = wcn36xx_smd_send_and_wait(wcn, msg_body.header.len);
+	if (ret) {
+		wcn36xx_err("Sending hal_thermal_mitigation failed\n");
+		goto out;
+	}
+	ret = wcn36xx_smd_rsp_status_check(wcn->hal_buf, wcn->hal_rsp_len);
+	if (ret) {
+		wcn36xx_err("hal_thermal_mitigation response failed err=%d\n", ret);
+		goto out;
+	}
+out:
+	mutex_unlock(&wcn->hal_mutex);
+	return ret;
+}
+
 int wcn36xx_smd_rsp_process(struct rpmsg_device *rpdev,
 			    void *buf, int len, void *priv, u32 addr)
 {
@@ -3313,6 +3447,11 @@ int wcn36xx_smd_rsp_process(struct rpmsg_device *rpdev,
 	struct wcn36xx *wcn = hw->priv;
 	struct wcn36xx_hal_ind_msg *msg_ind;
 	wcn36xx_dbg_dump(WCN36XX_DBG_SMD_DUMP, "SMD <<< ", buf, len);
+
+	if (len < sizeof(*msg_header)) {
+		wcn36xx_warn("Corrupted HAL message: length %d\n", len);
+		return 0;
+	}
 
 	switch (msg_header->msg_type) {
 	case WCN36XX_HAL_START_RSP:
@@ -3362,6 +3501,7 @@ int wcn36xx_smd_rsp_process(struct rpmsg_device *rpdev,
 	case WCN36XX_HAL_EXIT_IMPS_RSP:
 	case WCN36XX_HAL_UPDATE_CHANNEL_LIST_RSP:
 	case WCN36XX_HAL_ADD_BCN_FILTER_RSP:
+	case WCN36XX_HAL_SET_THERMAL_MITIGATION_RSP:
 		if (len > WCN36XX_HAL_BUF_SIZE) {
 			wcn36xx_warn("HAL response too large: %d\n", len);
 			break;

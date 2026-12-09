@@ -4,6 +4,7 @@
  */
 
 #include <linux/errno.h>
+#include <linux/iio/consumer.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
@@ -37,12 +38,34 @@
 #define PM8916_BMS_VM_S2_SAMPLE_INTERVAL_CTL 0x56
 #define PM8916_BMS_VM_S3_S7_OCV_DATA0 0x6A
 #define PM8916_BMS_VM_BMS_FIFO_REG_0_LSB 0xC0
+#define PM8916_BMS_VM_DATA_CTL2 0x43
+#define PM8916_BMS_VM_FIFO_CNT_SD_CLR BIT(2)
+
+/*
+ * Vbat LSB.  The BMS reports the battery through a 1/3 divider at
+ * 97656 uV per bit, i.e. 97656 / 1000 * 3 = 292.97 uV per LSB.  The
+ * downstream qpnp-vm-bms driver uses exactly that (V_PER_BIT_MUL_FACTOR
+ * 97656 / V_PER_BIT_DIV_FACTOR 1000, then VBATT_MUL_FACTOR 3), and the
+ * OCV table in the board DTS was measured against it -- so the two have
+ * to agree or every capacity point is shifted.  Mainline used 300, which
+ * reads 2.4 % high: a full 4.2 V pack showed up as 4.33 V (and tripped
+ * the over-voltage health flag).  Measured on mifib-v12: gauge 4.299 V
+ * vs 4.184 V at the connector, i.e. ~293 uV/LSB.
+ */
+#define PM8916_BMS_VM_VBAT_LSB_UV 293
 
 /* Using only 1 fifo is broken in hardware */
 #define PM8916_BMS_VM_FIFO_COUNT 2 /* 2 .. 8 */
 
 #define PM8916_BMS_VM_S1_SAMPLE_INTERVAL 10
 #define PM8916_BMS_VM_S2_SAMPLE_INTERVAL 10
+
+/*
+ * The hardware only captures a true open-circuit voltage while the system
+ * is off or suspended.  A sample older than this is no longer
+ * representative of the current state of charge.
+ */
+#define PM8916_BMS_VM_OCV_TIMEOUT_S 180
 
 struct pm8916_bms_vm_battery {
 	struct device *dev;
@@ -54,7 +77,55 @@ struct pm8916_bms_vm_battery {
 	time64_t last_ocv_time;
 	unsigned int vbat_now;
 	unsigned int fake_ocv;
+	struct iio_channel *batt_therm;
+	int temp;
 };
+
+/*
+ * The pack thermistor is wired to the PMIC VADC rather than to the BMS
+ * block, so it has to be sampled separately.  The channel is optional: a
+ * board that leaves "batt-therm" out of the BMS node simply does not get
+ * a temperature and keeps using the room-temperature OCV table.
+ */
+static int pm8916_bms_vm_update_temp(struct pm8916_bms_vm_battery *bat)
+{
+	int temp, ret;
+
+	if (!bat->batt_therm)
+		return -ENODATA;
+
+	/*
+	 * iio_read_channel_processed() returns the IIO value type on success
+	 * (IIO_VAL_INT == 1), not 0 -- testing it for non-zero discarded every
+	 * good sample and left bat->temp at the 25000 placeholder.
+	 */
+	ret = iio_read_channel_processed(bat->batt_therm, &temp);
+	if (ret < 0) {
+		dev_warn_once(bat->dev, "battery thermistor read failed: %d\n", ret);
+		return ret;
+	}
+
+	bat->temp = temp;
+	return 0;
+}
+
+/*
+ * The VM-BMS is voltage-only: there is no coulomb counter and no current
+ * sense, so the state of charge has to be derived from the voltage.
+ *
+ * Prefer the OCV captured by the hardware while the system was off or
+ * suspended; it is the only sample that is not distorted by the system
+ * load.  Once it goes stale, fall back to the running voltage.  That one
+ * sits below the true OCV while discharging, so the resulting capacity is
+ * a conservative (low) estimate rather than an optimistic one.
+ */
+static int pm8916_bms_vm_get_ocv(struct pm8916_bms_vm_battery *bat)
+{
+	if (ktime_get_seconds() - bat->last_ocv_time <= PM8916_BMS_VM_OCV_TIMEOUT_S)
+		return bat->last_ocv;
+
+	return bat->vbat_now;
+}
 
 static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
 					      enum power_supply_property psp,
@@ -70,10 +141,43 @@ static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
 
 		if (supplied < 0 && supplied != -ENODEV)
 			return supplied;
-		else if (supplied && supplied != -ENODEV)
-			val->intval = POWER_SUPPLY_STATUS_CHARGING;
-		else
+		else if (supplied && supplied != -ENODEV) {
+			union power_supply_propval charge = { 0 };
+
+			/*
+			 * The PM8916 LBC charger exposes a writable
+			 * charge_enabled property; when it is off the battery
+			 * is being *held* (the system rail is fed from VBUS via
+			 * PSTG_EN) rather than actually charged.  Report that as
+			 * "Not charging" instead of the misleading "Charging".
+			 * If the supplier does not report the property we fall
+			 * back to "Charging".
+			 */
+			if (power_supply_get_property_from_supplier(psy,
+					POWER_SUPPLY_PROP_CHARGE_ENABLED,
+					&charge) == 0 && !charge.intval)
+				val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+			else
+				val->intval = POWER_SUPPLY_STATUS_CHARGING;
+		} else
 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		return 0;
+
+	case POWER_SUPPLY_PROP_CAPACITY:
+		/*
+		 * A pack can be described without any OCV tables, in which case
+		 * there is no way to map voltage to state of charge.  Report the
+		 * value as unavailable instead of failing the read.
+		 */
+		if (!info->ocv_table[0])
+			return -ENODATA;
+
+		val->intval = power_supply_batinfo_ocv2cap(info,
+							   pm8916_bms_vm_get_ocv(bat),
+							   bat->temp / 1000);
+		if (val->intval < 0)
+			return val->intval;
+
 		return 0;
 
 	case POWER_SUPPLY_PROP_HEALTH:
@@ -85,9 +189,6 @@ static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
 			val->intval = POWER_SUPPLY_HEALTH_GOOD;
 		return 0;
 
-	case POWER_SUPPLY_PROP_CAPACITY:
-		val->intval = power_supply_batinfo_ocv2cap(info, bat->fake_ocv, 20);
-		return 0;
 
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		val->intval = bat->vbat_now;
@@ -96,12 +197,28 @@ static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
 		/*
 		 * Hardware only reliably measures OCV when the system is off or suspended.
-		 * We expose the last known OCV value on boot, invalidating it after 180 seconds.
+		 * We expose the last known OCV value on boot, invalidating it after
+		 * PM8916_BMS_VM_OCV_TIMEOUT_S seconds.
 		 */
-		if (ktime_get_seconds() - bat->last_ocv_time > 180)
+		if (ktime_get_seconds() - bat->last_ocv_time > PM8916_BMS_VM_OCV_TIMEOUT_S)
 			return -ENODATA;
 
 		val->intval = bat->last_ocv;
+		return 0;
+
+	case POWER_SUPPLY_PROP_TEMP:
+		if (!bat->batt_therm)
+			return -ENODATA;
+
+		/*
+		 * Sample on demand: the VADC read sleeps, so doing it here (process
+		 * context) is both safe and always fresh.  The FIFO IRQ still keeps
+		 * bat->temp warm for the OCV->capacity conversion.
+		 */
+		pm8916_bms_vm_update_temp(bat);
+
+		/* power_supply reports tenths of a degree Celsius */
+		val->intval = bat->temp / 100;
 		return 0;
 
 	default:
@@ -111,10 +228,11 @@ static int pm8916_bms_vm_battery_get_property(struct power_supply *psy,
 
 static enum power_supply_property pm8916_bms_vm_battery_properties[] = {
 	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_OCV,
+	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_HEALTH,
-	POWER_SUPPLY_PROP_CAPACITY,
 };
 
 static irqreturn_t pm8916_bms_vm_fifo_update_done_irq(int irq, void *data)
@@ -139,7 +257,7 @@ static irqreturn_t pm8916_bms_vm_fifo_update_done_irq(int irq, void *data)
 		return IRQ_HANDLED;
 
 	for (i = 0; i < PM8916_BMS_VM_FIFO_COUNT; i++) {
-		tmp = vbat_data[i] * 300 - 100000;
+		tmp = vbat_data[i] * PM8916_BMS_VM_VBAT_LSB_UV - 100000;
 
 		loc_delta = tmp - bat->vbat_now;
 		delta += loc_delta;
@@ -184,6 +302,20 @@ static irqreturn_t pm8916_bms_vm_fifo_update_done_irq(int irq, void *data)
 	if (supplied && bat->fake_ocv > info->voltage_max_design_uv)
 		bat->fake_ocv = info->voltage_max_design_uv;
 
+	/*
+	 * Release the FIFO latch.  FIFO_CNT_SD stays set until it is
+	 * cleared here, and while it is set the BMS does not signal
+	 * another "fifo update done" -- the first sample after probe
+	 * would be the only one ever taken, freezing vbat_now (and the
+	 * capacity derived from it) for the rest of the boot.
+	 */
+	ret = regmap_write(bat->regmap, bat->reg + PM8916_BMS_VM_DATA_CTL2,
+		   PM8916_BMS_VM_FIFO_CNT_SD_CLR);
+	if (ret)
+		dev_warn_once(bat->dev, "failed to clear BMS FIFO: %d\n", ret);
+
+	pm8916_bms_vm_update_temp(bat);
+
 	power_supply_changed(bat->battery);
 
 	return IRQ_HANDLED;
@@ -210,6 +342,15 @@ static int pm8916_bms_vm_battery_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	bat->dev = dev;
+	bat->temp = 25000; /* assume room temperature until measured */
+
+	bat->batt_therm = devm_iio_channel_get(dev, "batt-therm");
+	if (IS_ERR(bat->batt_therm)) {
+		if (PTR_ERR(bat->batt_therm) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(bat->batt_therm),
+					     "Unable to get battery thermistor\n");
+		bat->batt_therm = NULL;
+	}
 
 	bat->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!bat->regmap)
@@ -243,15 +384,30 @@ static int pm8916_bms_vm_battery_probe(struct platform_device *pdev)
 	if (ret)
 		goto comm_error;
 
+	/*
+	 * Release a latch inherited from a previous boot.  FIFO_CNT_SD lives
+	 * in the PMIC, which keeps running across a Linux reboot, so a unit
+	 * that ever ran a kernel without the handler-side clear comes up with
+	 * the bit already set -- and while it is set the block raises no
+	 * fifo_update_done, so the handler (the only place that clears it)
+	 * never runs.  Clear it once here so the next sample can interrupt.
+	 */
+	ret = regmap_write(bat->regmap, bat->reg + PM8916_BMS_VM_DATA_CTL2,
+			   PM8916_BMS_VM_FIFO_CNT_SD_CLR);
+	if (ret)
+		goto comm_error;
+
 	ret = regmap_bulk_read(bat->regmap,
 			       bat->reg + PM8916_BMS_VM_S3_S7_OCV_DATA0, &tmp, 2);
 	if (ret)
 		goto comm_error;
 
 	bat->last_ocv_time = ktime_get_seconds();
-	bat->last_ocv = tmp * 300;
+	bat->last_ocv = tmp * PM8916_BMS_VM_VBAT_LSB_UV;
 	bat->vbat_now = bat->last_ocv;
 	bat->fake_ocv = bat->last_ocv;
+
+	pm8916_bms_vm_update_temp(bat);
 
 	psy_cfg.drv_data = bat;
 	psy_cfg.of_node = dev->of_node;
@@ -318,7 +474,7 @@ static int pm8916_bms_vm_battery_resume(struct platform_device *pdev)
 			       bat->reg + PM8916_BMS_VM_S3_S7_OCV_DATA0, &tmp, 2);
 
 	bat->last_ocv_time = ktime_get_seconds();
-	bat->last_ocv = tmp * 300;
+	bat->last_ocv = tmp * PM8916_BMS_VM_VBAT_LSB_UV;
 	bat->fake_ocv = bat->last_ocv;
 
 	ret = regmap_write(bat->regmap,

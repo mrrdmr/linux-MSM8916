@@ -121,6 +121,125 @@ static const struct snd_kcontrol_new voice_tx_mixer_controls[] = {
 		       q6voice_get_mixer, q6voice_put_mixer),
 	SOC_SINGLE_EXT("QUIN_MI2S_TX", QUINARY_MI2S_TX, 1, 1, 0,
 		       q6voice_get_mixer, q6voice_put_mixer),
+	SOC_SINGLE_EXT("INT_BT_SCO_TX", INT_BT_SCO_TX, 1, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer),
+};
+
+static const struct snd_kcontrol_new int_bt_sco_rx_mixer_controls[] = {
+	SOC_SINGLE_EXT("CS-Voice", INT_BT_SCO_RX, 0, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer)
+};
+
+static const char * const q6voice_session_texts[] = { "CS", "VoLTE" };
+static const char * const q6voice_record_texts[] = {
+	"Off", "Downlink", "Uplink", "Both"
+};
+static SOC_ENUM_SINGLE_EXT_DECL(q6voice_session_enum, q6voice_session_texts);
+static SOC_ENUM_SINGLE_EXT_DECL(q6voice_record_enum, q6voice_record_texts);
+
+static struct q6voice *q6voice_from_kcontrol(struct snd_kcontrol *kcontrol)
+{
+	struct snd_soc_component *c = snd_soc_kcontrol_component(kcontrol);
+
+	return snd_soc_component_get_drvdata(c);
+}
+
+static int q6voice_session_get(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	ucontrol->value.enumerated.item[0] =
+		q6voice_get_session(q6voice_from_kcontrol(kcontrol), Q6VOICE_PATH_VOICE);
+	return 0;
+}
+
+static int q6voice_session_put(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct q6voice *v = q6voice_from_kcontrol(kcontrol);
+	unsigned int val = ucontrol->value.enumerated.item[0];
+	int ret;
+
+	if (val >= ARRAY_SIZE(q6voice_session_texts))
+		return -EINVAL;
+	if (q6voice_get_session(v, Q6VOICE_PATH_VOICE) == val)
+		return 0;
+	ret = q6voice_set_session(v, Q6VOICE_PATH_VOICE, val);
+	return ret ? ret : 1;
+}
+
+static int q6voice_record_get(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *ucontrol)
+{
+	/* Off=0, Downlink=RX, Uplink=TX, Both=RX|TX */
+	ucontrol->value.enumerated.item[0] =
+		q6voice_get_record(q6voice_from_kcontrol(kcontrol), Q6VOICE_PATH_VOICE);
+	return 0;
+}
+
+static int q6voice_record_put(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *ucontrol)
+{
+	struct q6voice *v = q6voice_from_kcontrol(kcontrol);
+	unsigned int val = ucontrol->value.enumerated.item[0];
+
+	if (val >= ARRAY_SIZE(q6voice_record_texts))
+		return -EINVAL;
+	if (q6voice_get_record(v, Q6VOICE_PATH_VOICE) == val)
+		return 0;
+	q6voice_set_record(v, Q6VOICE_PATH_VOICE, val);
+	return 1;
+}
+
+static int q6voice_playback_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	ucontrol->value.integer.value[0] =
+		q6voice_get_playback(q6voice_from_kcontrol(kcontrol), Q6VOICE_PATH_VOICE);
+	return 0;
+}
+
+static int q6voice_playback_put(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct q6voice *v = q6voice_from_kcontrol(kcontrol);
+	bool val = !!ucontrol->value.integer.value[0];
+
+	if (q6voice_get_playback(v, Q6VOICE_PATH_VOICE) == val)
+		return 0;
+	q6voice_set_playback(v, Q6VOICE_PATH_VOICE, val);
+	return 1;
+}
+
+static int q6voice_tx_mute_get(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	ucontrol->value.integer.value[0] =
+		q6voice_get_tx_mute(q6voice_from_kcontrol(kcontrol), Q6VOICE_PATH_VOICE);
+	return 0;
+}
+
+static int q6voice_tx_mute_put(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct q6voice *v = q6voice_from_kcontrol(kcontrol);
+	bool val = !!ucontrol->value.integer.value[0];
+
+	if (q6voice_get_tx_mute(v, Q6VOICE_PATH_VOICE) == val)
+		return 0;
+	q6voice_set_tx_mute(v, Q6VOICE_PATH_VOICE, val);
+	return 1;
+}
+
+static const struct snd_kcontrol_new q6voice_controls[] = {
+	SOC_ENUM_EXT("Voice Session", q6voice_session_enum,
+		     q6voice_session_get, q6voice_session_put),
+	SOC_ENUM_EXT("Voice Record", q6voice_record_enum,
+		     q6voice_record_get, q6voice_record_put),
+	SOC_SINGLE_BOOL_EXT("Voice Playback", 0,
+			    q6voice_playback_get, q6voice_playback_put),
+	/* mic (vocproc TX) mute; in-call playback still goes out */
+	SOC_SINGLE_BOOL_EXT("Voice Tx Mute", 0,
+			    q6voice_tx_mute_get, q6voice_tx_mute_put),
 };
 
 static const struct snd_kcontrol_new primary_mi2s_rx_mixer_controls[] = {
@@ -169,6 +288,9 @@ static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
 	SND_SOC_DAPM_MIXER("QUIN_MI2S_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
 			   quinary_mi2s_rx_mixer_controls,
 			   ARRAY_SIZE(quinary_mi2s_rx_mixer_controls)),
+	SND_SOC_DAPM_MIXER("INT_BT_SCO_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
+			   int_bt_sco_rx_mixer_controls,
+			   ARRAY_SIZE(int_bt_sco_rx_mixer_controls)),
 };
 
 static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
@@ -177,6 +299,7 @@ static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
 	{ "CS-Voice Capture Mixer",	"TERT_MI2S_TX",	"TERT_MI2S_TX" },
 	{ "CS-Voice Capture Mixer",	"QUAT_MI2S_TX",	"QUAT_MI2S_TX" },
 	{ "CS-Voice Capture Mixer",	"QUIN_MI2S_TX",	"QUIN_MI2S_TX" },
+	{ "CS-Voice Capture Mixer",	"INT_BT_SCO_TX", "INT_BT_SCO_TX" },
 	{ "CS-VOICE_UL1",		NULL,		"CS-Voice Capture Mixer" },
 
 	{ "PRI_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
@@ -184,11 +307,13 @@ static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
 	{ "TERT_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
 	{ "QUAT_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
 	{ "QUIN_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
+	{ "INT_BT_SCO_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
 	{ "PRI_MI2S_RX",		NULL,		"PRI_MI2S_RX Voice Mixer" },
 	{ "SEC_MI2S_RX",		NULL,		"SEC_MI2S_RX Voice Mixer" },
 	{ "TERT_MI2S_RX",		NULL,		"TERT_MI2S_RX Voice Mixer" },
 	{ "QUAT_MI2S_RX",		NULL,		"QUAT_MI2S_RX Voice Mixer" },
 	{ "QUIN_MI2S_RX",		NULL,		"QUIN_MI2S_RX Voice Mixer" },
+	{ "INT_BT_SCO_RX",		NULL,		"INT_BT_SCO_RX Voice Mixer" },
 };
 
 static unsigned int q6voice_reg_read(struct snd_soc_component *component,
@@ -213,6 +338,8 @@ static const struct snd_soc_component_driver q6voice_dai_component = {
 	.num_dapm_widgets = ARRAY_SIZE(q6voice_dapm_widgets),
 	.dapm_routes = q6voice_dapm_routes,
 	.num_dapm_routes = ARRAY_SIZE(q6voice_dapm_routes),
+	.controls = q6voice_controls,
+	.num_controls = ARRAY_SIZE(q6voice_controls),
 	.read = q6voice_reg_read,
 	.write = q6voice_reg_write,
 

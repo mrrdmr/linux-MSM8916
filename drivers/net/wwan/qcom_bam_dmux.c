@@ -14,12 +14,18 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/property.h>
+#include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/smem_state.h>
+#include <linux/remoteproc/qcom_rproc.h>
+#include <linux/ktime.h>
 #include <linux/spinlock.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#include <linux/delay.h>
 #include <net/pkt_sched.h>
 
 #define BAM_DMUX_BUFFER_SIZE		SZ_2K
@@ -32,10 +38,25 @@
 #define BAM_DMUX_AUTOSUSPEND_DELAY	1000
 #define BAM_DMUX_REMOTE_TIMEOUT		msecs_to_jiffies(2000)
 
+/*
+ * SSR powerup budget.  The first attempt polls the modem's A2 power-control
+ * line for 3200 ms, which is enough for a warm restart but NOT for a full
+ * modem firmware reload after a fatal error -- measured once at ~5.9 s
+ * (teardown 1405.70 s -> wwan ports attached 1413.57 s).  When the poll
+ * expires the work used to return and never run again, so the driver stayed
+ * with dmux->rx == dmux->tx == NULL forever: the modem never received a
+ * CMD_OPEN, ndo_open() failed with -EAGAIN, and the interface (and with it
+ * the default route) stayed down until a reboot.  Retry instead.
+ */
+#define BAM_DMUX_SSR_POWERUP_RETRY_MS	500
+#define BAM_DMUX_SSR_POWERUP_MAX_RETRIES	20	/* ~77 s of extra budget */
+
 enum {
 	BAM_DMUX_CMD_DATA,
 	BAM_DMUX_CMD_OPEN,
 	BAM_DMUX_CMD_CLOSE,
+	BAM_DMUX_CMD_STATUS,
+	BAM_DMUX_CMD_OPEN_NO_A2_PC,
 };
 
 enum {
@@ -47,7 +68,7 @@ enum {
 	BAM_DMUX_CH_DATA_5,
 	BAM_DMUX_CH_DATA_6,
 	BAM_DMUX_CH_DATA_7,
-	BAM_DMUX_NUM_CH
+	BAM_DMUX_NUM_CH,
 };
 
 struct bam_dmux_hdr {
@@ -59,10 +80,20 @@ struct bam_dmux_hdr {
 	u16 len;
 };
 
+enum bam_dmux_rx_slot_state {
+	BAM_DMUX_RX_SLOT_FREE = 0,
+	BAM_DMUX_RX_SLOT_SUBMITTING,
+	BAM_DMUX_RX_SLOT_SUBMITTED,
+	BAM_DMUX_RX_SLOT_COMPLETING,
+	BAM_DMUX_RX_SLOT_HANDLED,
+};
+
 struct bam_dmux_skb_dma {
 	struct bam_dmux *dmux;
 	struct sk_buff *skb;
 	dma_addr_t addr;
+	dma_cookie_t cookie;
+	enum bam_dmux_rx_slot_state rx_state;
 };
 
 struct bam_dmux {
@@ -76,12 +107,140 @@ struct bam_dmux {
 	struct completion pc_ack_completion;
 
 	struct dma_chan *rx, *tx;
+	/*
+	 * Channels terminated by an SSR teardown but deliberately NOT released
+	 * there.  dma_release_channel() -> bam_free_chan() writes BAM registers
+	 * (BAM_P_RST, BAM_IRQ_SRCS_MSK_EE, BAM_CTRL) and the BAM sits in the
+	 * MODEM's power domain (qcom,powered-remotely).  The SSR teardown always
+	 * runs with the modem power-collapsed -- the BEFORE_SHUTDOWN notifier
+	 * clears pc_state before scheduling it -- so releasing there races the
+	 * BAM power-down, and a register access to the unpowered BAM wedges the
+	 * AP (the T4->T5 hang).  The release is deferred to bam_dmux_power_on(),
+	 * which runs only once the modem (and hence the BAM) is powered again.
+	 */
+	struct dma_chan *rx_deferred, *tx_deferred;
+	u32 chan_gen; /* Incremented under rx_lock on every channel alloc/free; detects stale snapshots */
 	struct bam_dmux_skb_dma rx_skbs[BAM_DMUX_NUM_SKB];
 	struct bam_dmux_skb_dma tx_skbs[BAM_DMUX_NUM_SKB];
 	spinlock_t tx_lock; /* Protect tx_skbs, tx_next_skb */
+	spinlock_t rx_lock; /* Protect rx_skbs slot state, rearm, chan_gen, and telemetry */
+	atomic_t rx_active_callbacks;
+	wait_queue_head_t rx_callback_wait;
+	atomic_t rx_active_submitters;
+	wait_queue_head_t rx_submit_wait;
+	bool rx_tearing_down;
 	unsigned int tx_next_skb;
 	atomic_long_t tx_deferred_skb;
 	struct work_struct tx_wakeup_work;
+	struct delayed_work tx_retry_work; /* Retry deferred TX when modem wakes */
+	bool in_teardown; /* Guard against retry work re-queueing during/after teardown */
+
+	/* RX telemetry and Android-parity adaptive rearm */
+	u64 rx_callback_count;
+	u64 rx_last_callback_ns;
+	u64 rx_submit_count;
+	u64 rx_submit_failed;
+	u64 rx_rearm_count;
+	u64 pc_irq_count;
+	/*
+	 * Lost-PC-edge detection. pc_state is only ever updated from the
+	 * pc_irq edge handler, so a dropped assert edge desynchronises it
+	 * from the hardware and the driver stays quiesced forever.
+	 */
+	u64 pc_resync_count;
+	u64 pc_quiesce_ns;	/* boottime of last quiesce; 0 while awake */
+	u64 pc_quiesce_log_s;	/* last logged quiesced duration, seconds */
+	atomic64_t pc_vote_tx_count;
+	atomic64_t pc_unvote_tx_count;
+	atomic64_t pc_ack_irq_count;
+	atomic64_t pc_timeout_count;
+	/*
+	 * Set by bam_dmux_runtime_suspend() when it votes the modem DOWN,
+	 * cleared by bam_dmux_runtime_resume().  On the HMUF02-V5 board resume
+	 * waits for the modem to ack that down vote before voting up (Android
+	 * parity, bam_dmux.c ul_wakeup() :1909); see the gate in
+	 * bam_dmux_runtime_resume().
+	 */
+	bool pc_down_ack_pending;
+	atomic64_t pc_down_ack_wait_count;
+	atomic64_t pc_down_ack_timeout_count;
+	atomic64_t pm_suspend_attempts;
+	atomic64_t pm_suspend_completions;
+	atomic64_t pm_resume_attempts;
+	atomic64_t pm_last_suspend_ms;
+	atomic64_t pm_last_resume_ms;
+	atomic64_t pm_last_handshake_ms;
+	u64 pm_suspend_start_ns;
+	u64 cmd_data_count;
+	u64 cmd_open_count;
+	u64 cmd_close_count;
+	u64 cmd_status_count;
+	u64 cmd_open_no_a2_pc_count;
+	u64 cmd_unknown_count;
+	bool a2_pc_disabled;
+	/*
+	 * Set from the "qcom,a2-pin" device-tree property.  Only the boards
+	 * that need the modem's A2 kept powered (HMU05) set it; the A2 pin
+	 * itself is applied through pm_runtime_forbid() -- see the module
+	 * parameter and bam_dmux_apply_a2_pin() below.
+	 */
+	bool a2_pin_capable;
+	/*
+	 * Set in probe() when the board is pin-capable; the pin is applied from
+	 * bam_dmux_netdev_open() once the device is runtime-ACTIVE, so the
+	 * forbid's resume is a no-op and cannot race the boot handshake.
+	 */
+	bool a2_pin_pending;
+	atomic_t rx_queued_buffers;
+	struct delayed_work rx_rearm_work;
+	struct delayed_work rx_watchdog_work;
+
+	struct notifier_block ssr_nb;
+	void *ssr_notifier;
+	struct work_struct ssr_teardown_work;
+	struct delayed_work ssr_powerup_work;
+	unsigned int ssr_powerup_retries;
+	struct mutex state_lock;
+
+	atomic64_t rx_duplicate_submissions;
+	atomic64_t rx_negative_queue_count;
+
+	/*
+	 * Diagnostic for the TX-sweep race (patch 810): counts how many times a
+	 * TX slot was observed already swept by bam_dmux_free_skbs() while
+	 * bam_dmux_netdev_start_xmit() still owned it.  Every increment is a
+	 * crash that the guards prevented.  Exposed in rx_telemetry.
+	 */
+	atomic64_t tx_sweep_guard_hits;
+
+	/*
+	 * Diagnostics for the deferred-TX path (patch 811).  These exist to
+	 * decide one question with data instead of argument: when
+	 * bam_dmux_netdev_start_xmit() defers a packet because the runtime-PM
+	 * resume it just triggered is still in flight, does that packet ever
+	 * reach the BAM?
+	 *
+	 *   tx_defer_queued      defer branch taken (start_xmit:635)
+	 *   tx_defer_submitted   deferred slot actually submitted by
+	 *                        bam_dmux_tx_wakeup_work()
+	 *   tx_defer_wiped       deferred *bits* discarded by
+	 *                        bam_dmux_pm_restart()/bam_dmux_power_off()
+	 *   tx_defer_wiped_live  of those bits, how many still had an skb --
+	 *                        i.e. a real packet destroyed, not a stale bit
+	 *   tx_submit_ok         any successful bam_dmux_skb_dma_submit_tx()
+	 *   tx_complete          TX DMA completions (bam_dmux_tx_callback)
+	 *
+	 * A ping that is lost with tx_defer_queued+1 / tx_defer_wiped_live+1 /
+	 * tx_defer_submitted+0 / tx_complete+0 is a packet destroyed by the
+	 * wake path, not a modem that failed to answer.
+	 */
+	atomic64_t tx_defer_queued;
+	atomic64_t tx_defer_submitted;
+	atomic64_t tx_defer_preserved;
+	atomic64_t tx_defer_wiped;
+	atomic64_t tx_defer_wiped_live;
+	atomic64_t tx_submit_ok;
+	atomic64_t tx_complete;
 
 	DECLARE_BITMAP(remote_channels, BAM_DMUX_NUM_CH);
 	struct work_struct register_netdev_work;
@@ -93,8 +252,55 @@ struct bam_dmux_netdev {
 	u8 ch;
 };
 
+static bool bam_dmux_check_invariants(struct bam_dmux *dmux)
+{
+	unsigned long flags;
+	int i, mapped = 0, queued = 0;
+	bool chan_ok, desc_ok;
+	bool pc_st;
+	u8 pc_ack;
+
+	/* 1. Verify channels allocated and not tearing down under rx_lock */
+	spin_lock_irqsave(&dmux->rx_lock, flags);
+	chan_ok = (dmux->rx != NULL && dmux->tx != NULL && !dmux->rx_tearing_down);
+	if (!chan_ok) {
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
+		dev_dbg(dmux->dev, "invariants: channels not allocated or tearing down\n");
+		return false;
+	}
+
+	/* 2. Verify descriptors mapped and submitted under rx_lock */
+	for (i = 0; i < BAM_DMUX_NUM_SKB; i++) {
+		if (dmux->rx_skbs[i].addr && dmux->rx_skbs[i].skb)
+			mapped++;
+		if (dmux->rx_skbs[i].rx_state == BAM_DMUX_RX_SLOT_SUBMITTED)
+			queued++;
+	}
+	pc_st = READ_ONCE(dmux->pc_state);
+	pc_ack = dmux->pc_ack_state;
+	spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+	desc_ok = (mapped == BAM_DMUX_NUM_SKB && queued > 0);
+	if (!desc_ok) {
+		dev_warn(dmux->dev,
+			 "invariants: rx descriptors degraded (mapped=%d/32, queued=%d/32, pc=%d, ack=%d)\n",
+			 mapped, queued, pc_st, pc_ack);
+		return false;
+	}
+
+	dev_dbg(dmux->dev,
+		"invariants: OK (mapped=%d, queued=%d, pc=%d, ack=%d)\n",
+		mapped, queued, pc_st, pc_ack);
+	return true;
+}
+
 static void bam_dmux_pc_vote(struct bam_dmux *dmux, bool enable)
 {
+	if (enable)
+		atomic64_inc(&dmux->pc_vote_tx_count);
+	else
+		atomic64_inc(&dmux->pc_unvote_tx_count);
+
 	reinit_completion(&dmux->pc_ack_completion);
 	qcom_smem_state_update_bits(dmux->pc, dmux->pc_mask,
 				    enable ? dmux->pc_mask : 0);
@@ -107,10 +313,102 @@ static void bam_dmux_pc_ack(struct bam_dmux *dmux)
 	dmux->pc_ack_state = !dmux->pc_ack_state;
 }
 
+/*
+ * bam_dmux_pc_line_asserted - Read the true hardware level of the modem's
+ * A2 power-control line.
+ *
+ * pc_state only tracks the pc_irq edges, so it can disagree with the wire if
+ * an edge was dropped. Returns false when the level cannot be read, so
+ * callers never act on unknown state.
+ */
+static bool bam_dmux_pc_line_asserted(struct bam_dmux *dmux)
+{
+	bool level = false;
+
+	if (irq_get_irqchip_state(dmux->pc_irq, IRQCHIP_STATE_LINE_LEVEL,
+				  &level))
+		return false;
+
+	return level;
+}
+
+/*
+ * Board-gated A2 pin.
+ *
+ * The modem's A2 (BAM) power domain is voted DOWN in
+ * bam_dmux_runtime_suspend() -- the only caller of bam_dmux_pc_vote(dmux,
+ * false) -- one second after the last TX (the autosuspend delay).  On the
+ * HMU05 modem that power-collapse occasionally wedges the modem's internal
+ * quiesce handshake and it asserts a2_power.c:1189, so the userspace image
+ * used to hold power/control=on forever (the modem-a2-hold init script).
+ *
+ * Enforce the same invariant in the driver instead: pm_runtime_forbid() is
+ * exactly what writing "on" to power/control does -- it clears
+ * dev->power.runtime_auto and bumps the usage count, so the PM core never
+ * calls bam_dmux_runtime_suspend() and the A2 vote is never released.
+ *
+ * The pin is applied only on boards whose DT sets "qcom,a2-pin" (HMU05);
+ * the other boards' firmware (UFI001B = HIMU_U01_MODEM_V2.0, UZ801, ...)
+ * does not need it and must keep the normal runtime-suspend behaviour.
+ * The a2_pin module parameter flips the pin at run time for A/B soaks
+ * without reflashing:
+ *
+ *     echo 0 > /sys/module/qcom_bam_dmux/parameters/a2_pin   # control=auto
+ *     echo 1 > /sys/module/qcom_bam_dmux/parameters/a2_pin   # control=on
+ *
+ * The effective pin is a2_pin_capable (DT) && a2_pin (parameter).
+ *
+ * pm_runtime_forbid() is only cheap when the device is already runtime-ACTIVE
+ * (its rpm_resume() is then a no-op).  If the device is still RPM_SUSPENDED
+ * the forbid forces a resume, and that resume's up-vote is only acked once the
+ * modem's A2 is up and stable -- so the pin is applied from
+ * bam_dmux_netdev_open() (after its pm_runtime_resume_and_get()), never from
+ * probe or the pc-line assert.  See the callers for the boot-time details.
+ */
+static bool a2_pin = true;
+
+/*
+ * Bitmask of BAM-DMUX channels that get a netdev.  The UFI modems open
+ * all eight data channels but only ever route rmnet data on channel 0,
+ * so the default exposes a single wwanX raw-ip interface.  This only
+ * gates alloc_netdev(); the channel tracking and the RX drop path for
+ * channel without a netdev ("Data for inactive channel") are unchanged.
+ */
+static unsigned int netdev_mask = 0x1;
+
+static DEFINE_MUTEX(bam_dmux_pin_lock);
+static struct bam_dmux *bam_dmux_pin_dmux;
+
+static void bam_dmux_apply_a2_pin(struct bam_dmux *dmux)
+{
+	if (!dmux || !dmux->a2_pin_capable)
+		return;
+
+	if (a2_pin)
+		pm_runtime_forbid(dmux->dev);
+	else
+		pm_runtime_allow(dmux->dev);
+}
+
 static bool bam_dmux_skb_dma_map(struct bam_dmux_skb_dma *skb_dma,
 				 enum dma_data_direction dir)
 {
 	struct device *dev = skb_dma->dmux->dev;
+
+	/*
+	 * An A2 power-collapse sweep (bam_dmux_free_skbs() from
+	 * bam_dmux_pm_restart()/bam_dmux_power_off()) can NULL the slot while
+	 * bam_dmux_netdev_start_xmit() is between bam_dmux_tx_queue() and this
+	 * call, because start_xmit does not hold state_lock.  The sweep also
+	 * freed the skb, so there is nothing to map -- fail instead of
+	 * dereferencing NULL.  The caller's drop path detects the sweep and
+	 * leaves cleanup to it.
+	 */
+	if (!skb_dma->skb) {
+		atomic64_inc(&skb_dma->dmux->tx_sweep_guard_hits);
+		dev_dbg(dev, "DMA map skipped: TX slot already swept\n");
+		return false;
+	}
 
 	skb_dma->addr = dma_map_single(dev, skb_dma->skb->data, skb_dma->skb->len, dir);
 	if (dma_mapping_error(dev, skb_dma->addr)) {
@@ -125,7 +423,10 @@ static bool bam_dmux_skb_dma_map(struct bam_dmux_skb_dma *skb_dma,
 static void bam_dmux_skb_dma_unmap(struct bam_dmux_skb_dma *skb_dma,
 				   enum dma_data_direction dir)
 {
-	dma_unmap_single(skb_dma->dmux->dev, skb_dma->addr, skb_dma->skb->len, dir);
+	if (!skb_dma->addr)
+		return;
+	if (skb_dma->skb)
+		dma_unmap_single(skb_dma->dmux->dev, skb_dma->addr, skb_dma->skb->len, dir);
 	skb_dma->addr = 0;
 }
 
@@ -180,6 +481,7 @@ static void bam_dmux_tx_callback(void *data)
 	struct bam_dmux_skb_dma *skb_dma = data;
 	struct sk_buff *skb = skb_dma->skb;
 
+	atomic64_inc(&skb_dma->dmux->tx_complete);
 	bam_dmux_tx_done(skb_dma);
 	dev_consume_skb_any(skb);
 }
@@ -188,6 +490,21 @@ static bool bam_dmux_skb_dma_submit_tx(struct bam_dmux_skb_dma *skb_dma)
 {
 	struct bam_dmux *dmux = skb_dma->dmux;
 	struct dma_async_tx_descriptor *desc;
+
+	/*
+	 * Defensive: never dereference skb_dma->skb->len without checking it.
+	 * A slot with no skb cannot be submitted -- its descriptor would have
+	 * nothing to transmit.  This is reachable when a concurrent A2
+	 * power-collapse sweep NULLs the slot between the caller's check and
+	 * this call (bam_dmux_netdev_start_xmit() holds no state_lock), and it
+	 * is the exact fault observed at bam_dmux_tx_wakeup_work+0xc8:
+	 *   ldr w22, [x2, #0x70]  (skb_dma->skb->len)  with x2 = NULL
+	 */
+	if (!skb_dma->skb) {
+		atomic64_inc(&dmux->tx_sweep_guard_hits);
+		dev_dbg(dmux->dev, "TX submit skipped: slot has no skb\n");
+		return false;
+	}
 
 	desc = dmaengine_prep_slave_single(dmux->tx, skb_dma->addr,
 					   skb_dma->skb->len, DMA_MEM_TO_DEV,
@@ -200,6 +517,12 @@ static bool bam_dmux_skb_dma_submit_tx(struct bam_dmux_skb_dma *skb_dma)
 	desc->callback = bam_dmux_tx_callback;
 	desc->callback_param = skb_dma;
 	desc->cookie = dmaengine_submit(desc);
+	if (dma_submit_error(desc->cookie)) {
+		dev_err(dmux->dev, "Failed to submit TX DMA descriptor: %d\n", desc->cookie);
+		return false;
+	}
+
+	atomic64_inc(&dmux->tx_submit_ok);
 	return true;
 }
 
@@ -244,15 +567,57 @@ static int bam_dmux_send_cmd(struct bam_dmux_netdev *bndev, u8 cmd)
 	hdr->cmd = cmd;
 	hdr->ch = bndev->ch;
 
-	skb_dma = bam_dmux_tx_queue(dmux, skb);
-	if (!skb_dma) {
-		ret = -EAGAIN;
+	/*
+	 * Ordering is load-bearing: acquire the runtime-PM reference BEFORE
+	 * reserving a TX slot.
+	 *
+	 * pm_runtime_get_sync() may run bam_dmux_runtime_resume(), which votes
+	 * SMSM_A2_POWER_CONTROL high.  The modem then asserts the A2 power-control
+	 * line and bam_dmux_pc_irq() takes the wake transition, which calls
+	 * bam_dmux_pm_restart().  That path frees every slot in tx_skbs[] because
+	 * the preceding quiesce terminated their descriptors, so their completion
+	 * callbacks can never fire to clear them.
+	 *
+	 * If the slot were reserved first, pm_restart() would free the skb out
+	 * from under this function and bam_dmux_skb_dma_map() would dereference
+	 * skb_dma->skb == NULL.  That is the observed crash:
+	 *
+	 *   pc : bam_dmux_skb_dma_map+0x20  ldr x20, [x1, #0xc8]  (x1 = 0)
+	 *   lr : bam_dmux_send_cmd+0x98
+	 *   x19/x20 = &dmux->tx_skbs[0]   (pm_restart() reset tx_next_skb to 0)
+	 *
+	 * It is reached from bam_dmux_netdev_stop() under RTNL, so the oops leaks
+	 * RTNL and every later network configuration operation hangs forever.
+	 *
+	 * Reserving only after the resume has completed makes that interleaving
+	 * impossible: once the reference is held the device cannot be suspended,
+	 * so bam_dmux_pm_restart() cannot run again until this slot is submitted.
+	 */
+	ret = pm_runtime_get_sync(dmux->dev);
+	if (ret < 0) {
+		/* __pm_runtime_resume() bumps usage_count even when it fails. */
+		pm_runtime_put_noidle(dmux->dev);
 		goto free_skb;
 	}
 
-	ret = pm_runtime_get_sync(dmux->dev);
-	if (ret < 0)
-		goto tx_fail;
+	/*
+	 * The resume can also return success after its handshake timed out, in
+	 * which case the modem is still collapsed and pc_state is false.  Do not
+	 * reserve a slot in that state either -- the eventual wake transition
+	 * would free it.  Fail instead so the caller retries later.
+	 */
+	if (!READ_ONCE(dmux->pc_state)) {
+		dev_warn_once(dmux->dev,
+			      "bam_dmux: refusing to queue command while modem is collapsed\n");
+		ret = -EAGAIN;
+		goto put_skb;
+	}
+
+	skb_dma = bam_dmux_tx_queue(dmux, skb);
+	if (!skb_dma) {
+		ret = -EAGAIN;
+		goto put_skb;
+	}
 
 	if (!bam_dmux_skb_dma_map(skb_dma, DMA_TO_DEVICE)) {
 		ret = -ENOMEM;
@@ -268,8 +633,15 @@ static int bam_dmux_send_cmd(struct bam_dmux_netdev *bndev, u8 cmd)
 	return 0;
 
 tx_fail:
+	/* bam_dmux_tx_done() releases the reference taken above. */
 	bam_dmux_tx_done(skb_dma);
 free_skb:
+	dev_kfree_skb(skb);
+	return ret;
+
+put_skb:
+	pm_runtime_mark_last_busy(dmux->dev);
+	pm_runtime_put_autosuspend(dmux->dev);
 	dev_kfree_skb(skb);
 	return ret;
 }
@@ -279,11 +651,50 @@ static int bam_dmux_netdev_open(struct net_device *netdev)
 	struct bam_dmux_netdev *bndev = netdev_priv(netdev);
 	int ret;
 
-	ret = bam_dmux_send_cmd(bndev, BAM_DMUX_CMD_OPEN);
-	if (ret)
+	ret = pm_runtime_resume_and_get(bndev->dmux->dev);
+	if (ret < 0)
 		return ret;
 
+	/*
+	 * Apply the board-gated A2 pin (see bam_dmux_apply_a2_pin()).  Do it
+	 * here, AFTER the resume: the device is now runtime-ACTIVE, so
+	 * pm_runtime_forbid() is a no-op resume and cannot collide with the
+	 * boot power-control handshake.  Applying it earlier -- at probe, or on
+	 * the pc-line assert -- forces a resume whose up-vote the modem, still
+	 * bringing its A2 up, does not re-ack, logging a spurious 2 s "pc-ack
+	 * timeout during resume" at every boot.  The userspace pin this
+	 * replaces likewise took effect only once the interface was up.
+	 */
+	if (READ_ONCE(bndev->dmux->a2_pin_pending)) {
+		WRITE_ONCE(bndev->dmux->a2_pin_pending, false);
+		mutex_lock(&bam_dmux_pin_lock);
+		bam_dmux_apply_a2_pin(bndev->dmux);
+		mutex_unlock(&bam_dmux_pin_lock);
+	}
+
+	ret = bam_dmux_send_cmd(bndev, BAM_DMUX_CMD_OPEN);
+	if (ret) {
+		pm_runtime_put(bndev->dmux->dev);
+		return ret;
+	}
+
 	netif_start_queue(netdev);
+	/*
+	 * Release the open-time reference immediately so the 1000 ms autosuspend
+	 * timer can actually run.  Holding it here pinned pm_usage_count at 1 for
+	 * as long as the interface stayed up, so bam_dmux_runtime_suspend() never
+	 * executed and SMSM_A2_POWER_CONTROL was never cleared: the AP never
+	 * permitted the modem to power collapse.
+	 *
+	 * Android does the equivalent in ul_timeout(): 1000 ms after the last TX
+	 * it calls ul_powerdown() -> power_vote(0), clearing SMSM_A2_POWER_CONTROL
+	 * so the A2 can collapse, and ul_wakeup() -> power_vote(1) re-arms it on
+	 * demand.  Here, RX/TX activity re-arms the timer through
+	 * pm_runtime_mark_last_busy(), and the TX paths re-acquire with
+	 * pm_runtime_get*() (balanced by bam_dmux_tx_done()).
+	 */
+	pm_runtime_mark_last_busy(bndev->dmux->dev);
+	pm_runtime_put_autosuspend(bndev->dmux->dev);
 	return 0;
 }
 
@@ -293,6 +704,13 @@ static int bam_dmux_netdev_stop(struct net_device *netdev)
 
 	netif_stop_queue(netdev);
 	bam_dmux_send_cmd(bndev, BAM_DMUX_CMD_CLOSE);
+	/*
+	 * open() no longer holds a reference across the interface lifetime, so
+	 * there is nothing to put here.  Just restart the autosuspend timer;
+	 * the reference taken by bam_dmux_send_cmd() above is released by
+	 * bam_dmux_tx_done() when the CMD_CLOSE descriptor completes.
+	 */
+	pm_runtime_mark_last_busy(bndev->dmux->dev);
 	return 0;
 }
 
@@ -307,7 +725,7 @@ static int bam_dmux_tx_prepare_skb(struct bam_dmux_netdev *bndev,
 				   struct sk_buff *skb)
 {
 	unsigned int head = needed_room(skb_headroom(skb), BAM_DMUX_HDR_SIZE);
-	unsigned int pad = sizeof(u32) - skb->len % sizeof(u32);
+	unsigned int pad = (sizeof(u32) - (skb->len % sizeof(u32))) % sizeof(u32);
 	unsigned int tail = needed_room(skb_tailroom(skb), pad);
 	struct bam_dmux_hdr *hdr;
 	int ret;
@@ -337,28 +755,62 @@ static netdev_tx_t bam_dmux_netdev_start_xmit(struct sk_buff *skb,
 	struct bam_dmux_netdev *bndev = netdev_priv(netdev);
 	struct bam_dmux *dmux = bndev->dmux;
 	struct bam_dmux_skb_dma *skb_dma;
+	unsigned int len;
 	int active, ret;
 
-	skb_dma = bam_dmux_tx_queue(dmux, skb);
-	if (!skb_dma)
-		return NETDEV_TX_BUSY;
+	if (READ_ONCE(dmux->in_teardown)) {
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
 
+	/*
+	 * Same ordering rule as bam_dmux_send_cmd(): take the PM reference before
+	 * reserving a TX slot.  bam_dmux_runtime_resume() -> bam_dmux_pm_restart()
+	 * frees every slot in tx_skbs[], so reserving first would let the slot be
+	 * freed before bam_dmux_skb_dma_map() dereferences skb_dma->skb.
+	 */
 	active = pm_runtime_get(dmux->dev);
-	if (active < 0 && active != -EINPROGRESS)
-		goto drop;
+	if (active < 0 && active != -EINPROGRESS) {
+		/* __pm_runtime_resume() bumps usage_count even when it fails. */
+		pm_runtime_put_noidle(dmux->dev);
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+
+	skb_dma = bam_dmux_tx_queue(dmux, skb);
+	if (!skb_dma) {
+		pm_runtime_mark_last_busy(dmux->dev);
+		pm_runtime_put_autosuspend(dmux->dev);
+		return NETDEV_TX_BUSY;
+	}
 
 	ret = bam_dmux_tx_prepare_skb(bndev, skb);
 	if (ret)
 		goto drop;
 
+	/*
+	 * Snapshot the on-wire length now, while we still own the skb.
+	 * Once the DMA is submitted the completion callback
+	 * (bam_dmux_tx_callback -> bam_dmux_tx_done -> dev_consume_skb_any)
+	 * can free this skb before the accounting below runs.  Reading
+	 * skb->len after that is a use-after-free and yields a garbage
+	 * tx_bytes increment (observed: one freed skb accounted ~4 GB).
+	 */
+	len = skb->len;
+
 	if (!bam_dmux_skb_dma_map(skb_dma, DMA_TO_DEVICE))
 		goto drop;
 
-	if (active <= 0) {
-		/* Cannot sleep here so mark skb for wakeup handler and return */
+	if (active <= 0 || !READ_ONCE(dmux->pc_state)) {
+		/* Cannot sleep here, or modem not awake yet: mark skb for wakeup handler and return */
+		atomic64_inc(&dmux->tx_defer_queued);
 		if (!atomic_long_fetch_or(BIT(skb_dma - dmux->tx_skbs),
-					  &dmux->tx_deferred_skb))
-			queue_pm_work(&dmux->tx_wakeup_work);
+					  &dmux->tx_deferred_skb)) {
+			if (!READ_ONCE(dmux->in_teardown))
+				queue_pm_work(&dmux->tx_wakeup_work);
+		}
+		DEV_STATS_INC(netdev, tx_packets);
+		DEV_STATS_ADD(netdev, tx_bytes, len);
 		return NETDEV_TX_OK;
 	}
 
@@ -366,39 +818,166 @@ static netdev_tx_t bam_dmux_netdev_start_xmit(struct sk_buff *skb,
 		goto drop;
 
 	dma_async_issue_pending(dmux->tx);
+	DEV_STATS_INC(netdev, tx_packets);
+	DEV_STATS_ADD(netdev, tx_bytes, len);
 	return NETDEV_TX_OK;
 
 drop:
+	/*
+	 * A concurrent A2 power-collapse sweep (bam_dmux_free_skbs() from
+	 * bam_dmux_pm_restart()/bam_dmux_power_off()) may have freed this skb
+	 * and released its runtime-PM reference while we were between
+	 * bam_dmux_tx_queue() and here -- start_xmit holds no state_lock, so
+	 * that sweep can win.  The slot no longer holding our skb is the
+	 * signal: the sweep owns the cleanup, and calling
+	 * bam_dmux_tx_done()/dev_kfree_skb_any() here would double-free the
+	 * skb and double-put the PM reference.
+	 */
+	if (READ_ONCE(skb_dma->skb) != skb) {
+		atomic64_inc(&dmux->tx_sweep_guard_hits);
+		return NETDEV_TX_OK;
+	}
+
 	bam_dmux_tx_done(skb_dma);
 	dev_kfree_skb_any(skb);
 	return NETDEV_TX_OK;
 }
 
+/* BAM_DMUX_TX_RETRY_DELAY_MS: Bounded retry delay when modem is transitioning.
+ * Short enough to avoid noticeable TX latency; long enough to not busy-loop.
+ */
+#define BAM_DMUX_TX_RETRY_DELAY_MS 20
+
+static void bam_dmux_tx_retry_work(struct work_struct *work);
+
 static void bam_dmux_tx_wakeup_work(struct work_struct *work)
 {
 	struct bam_dmux *dmux = container_of(work, struct bam_dmux, tx_wakeup_work);
-	unsigned long pending;
-	int ret, i;
+	unsigned long pending, failed_bits;
+	int ret, i, submitted = 0;
+
+	if (READ_ONCE(dmux->in_teardown))
+		return;
 
 	ret = pm_runtime_resume_and_get(dmux->dev);
 	if (ret < 0) {
-		dev_err(dmux->dev, "Failed to resume: %d\n", ret);
+		/*
+		 * PM resume failed — do NOT acquire a reference, do NOT clear
+		 * tx_deferred_skb. Schedule a bounded retry so packets are not
+		 * silently orphaned.
+		 */
+		dev_dbg(dmux->dev, "TX wakeup: PM resume failed (%d), scheduling retry\n", ret);
+		if (!READ_ONCE(dmux->in_teardown))
+			schedule_delayed_work(&dmux->tx_retry_work,
+					      msecs_to_jiffies(BAM_DMUX_TX_RETRY_DELAY_MS));
 		return;
 	}
 
-	pending = atomic_long_xchg(&dmux->tx_deferred_skb, 0);
-	if (!pending)
-		goto out;
+	/*
+	 * Hold state_lock across the confirmed-awake check, deferred bitmap exchange,
+	 * TX submissions, and dma_async_issue_pending() to protect against concurrent
+	 * SSR teardown or power_off freeing dmux->tx or TX slots.
+	 */
+	mutex_lock(&dmux->state_lock);
 
-	dev_dbg(dmux->dev, "pending skbs after wakeup: %#lx\n", pending);
-	for_each_set_bit(i, &pending, BAM_DMUX_NUM_SKB) {
-		bam_dmux_skb_dma_submit_tx(&dmux->tx_skbs[i]);
+	/*
+	 * Double-check that modem is confirmed awake and driver is not tearing
+	 * down before DMA submission.
+	 */
+	if (!READ_ONCE(dmux->pc_state) || READ_ONCE(dmux->in_teardown)) {
+		mutex_unlock(&dmux->state_lock);
+		pm_runtime_mark_last_busy(dmux->dev);
+		pm_runtime_put_autosuspend(dmux->dev);
+		dev_dbg(dmux->dev, "TX wakeup: pc_state false or in teardown, scheduling retry\n");
+		if (!READ_ONCE(dmux->in_teardown))
+			schedule_delayed_work(&dmux->tx_retry_work,
+					      msecs_to_jiffies(BAM_DMUX_TX_RETRY_DELAY_MS));
+		return;
 	}
-	dma_async_issue_pending(dmux->tx);
+
+	/*
+	 * pc_state is confirmed true under state_lock. Clear tx_deferred_skb
+	 * atomically now — only at this point is it safe to submit descriptors to the BAM.
+	 */
+	pending = atomic_long_xchg(&dmux->tx_deferred_skb, 0);
+	if (!pending) {
+		mutex_unlock(&dmux->state_lock);
+		goto out;
+	}
+
+	dev_dbg(dmux->dev, "TX wakeup: submitting pending skbs %#lx\n", pending);
+	failed_bits = 0;
+	for_each_set_bit(i, &pending, BAM_DMUX_NUM_SKB) {
+		struct bam_dmux_skb_dma *skb_dma = &dmux->tx_skbs[i];
+		struct sk_buff *skb = skb_dma->skb;
+
+		/*
+		 * A set bit whose slot holds no skb is stale: the slot was
+		 * swept by bam_dmux_free_skbs() after bam_dmux_start_xmit()
+		 * deferred it.  start_xmit sets tx_deferred_skb without
+		 * state_lock, so it can re-arm a bit for a slot the sweep has
+		 * already freed.  Both that sweep and this loop hold
+		 * state_lock, so this test is race-free.  Drop the bit -- the
+		 * skb is gone and its PM reference was released by the sweep,
+		 * so there is nothing to submit and nothing to retry.
+		 */
+		if (!skb) {
+			atomic64_inc(&dmux->tx_sweep_guard_hits);
+			dev_dbg(dmux->dev, "TX wakeup: slot %d has no skb, dropping stale bit\n", i);
+			continue;
+		}
+
+		if (!bam_dmux_skb_dma_submit_tx(skb_dma)) {
+			/*
+			 * Submission failed — restore the bit in tx_deferred_skb
+			 * so a subsequent retry can attempt it again.
+			 */
+			dev_err(dmux->dev, "TX wakeup: DMA submit failed for slot %d, restoring\n", i);
+			atomic_long_or(BIT(i), &dmux->tx_deferred_skb);
+			failed_bits |= BIT(i);
+			(void)skb; /* skb_dma->skb still owned by slot */
+		} else {
+			atomic64_inc(&dmux->tx_defer_submitted);
+			submitted++;
+		}
+	}
+
+	if (submitted && dmux->tx)
+		dma_async_issue_pending(dmux->tx);
+
+	mutex_unlock(&dmux->state_lock);
+
+	if (failed_bits && !READ_ONCE(dmux->in_teardown)) {
+		/* Bounded retry for any slots that could not be submitted */
+		schedule_delayed_work(&dmux->tx_retry_work,
+				      msecs_to_jiffies(BAM_DMUX_TX_RETRY_DELAY_MS));
+	}
 
 out:
 	pm_runtime_mark_last_busy(dmux->dev);
 	pm_runtime_put_autosuspend(dmux->dev);
+}
+
+/*
+ * bam_dmux_tx_retry_work - Delayed retry for deferred TX packets.
+ *
+ * Re-enters the wakeup path. By queuing tx_wakeup_work (non-delayed) we
+ * reuse all existing logic including the pc_state check and per-slot
+ * submission, without duplicating it here.
+ */
+static void bam_dmux_tx_retry_work(struct work_struct *work)
+{
+	struct bam_dmux *dmux = container_of(to_delayed_work(work),
+					     struct bam_dmux, tx_retry_work);
+
+	if (READ_ONCE(dmux->in_teardown))
+		return;
+
+	if (!atomic_long_read(&dmux->tx_deferred_skb))
+		return; /* Nothing pending; nothing to do */
+
+	dev_dbg(dmux->dev, "TX retry: re-queuing wakeup work\n");
+	queue_work(system_wq, &dmux->tx_wakeup_work);
 }
 
 static const struct net_device_ops bam_dmux_ops = {
@@ -441,6 +1020,9 @@ static void bam_dmux_register_netdev_work(struct work_struct *work)
 		if (dmux->netdevs[ch])
 			continue;
 
+		if (!(netdev_mask & BIT(ch)))
+			continue;
+
 		netdev = alloc_netdev(sizeof(*bndev), "wwan%d", NET_NAME_ENUM,
 				      bam_dmux_netdev_setup);
 		if (!netdev)
@@ -467,36 +1049,115 @@ static void bam_dmux_register_netdev_work(struct work_struct *work)
 
 static void bam_dmux_rx_callback(void *data);
 
-static bool bam_dmux_skb_dma_submit_rx(struct bam_dmux_skb_dma *skb_dma)
+/* Unified state-safe RX buffer allocation, mapping, and DMA submission */
+static bool bam_dmux_rx_slot_submit(struct bam_dmux_skb_dma *skb_dma,
+				    gfp_t gfp, bool is_rearm)
 {
 	struct bam_dmux *dmux = skb_dma->dmux;
 	struct dma_async_tx_descriptor *desc;
+	unsigned long flags;
+	struct sk_buff *skb = NULL;
+	bool newly_allocated = false;
+
+	/* 1. Under rx_lock, reject submission if tearing down or inactive */
+	spin_lock_irqsave(&dmux->rx_lock, flags);
+	if (dmux->rx_tearing_down || !READ_ONCE(dmux->pc_state) || !dmux->rx) {
+		skb_dma->rx_state = BAM_DMUX_RX_SLOT_FREE;
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
+		return false;
+	}
+
+	/* Only FREE or HANDLED slots may transition to SUBMITTING */
+	if (skb_dma->rx_state != BAM_DMUX_RX_SLOT_FREE &&
+	    skb_dma->rx_state != BAM_DMUX_RX_SLOT_HANDLED) {
+		if (skb_dma->rx_state == BAM_DMUX_RX_SLOT_SUBMITTED)
+			atomic64_inc(&dmux->rx_duplicate_submissions);
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
+		return false;
+	}
+
+	/* 2. Increment rx_active_submitters */
+	atomic_inc(&dmux->rx_active_submitters);
+
+	/* 3. Reserve the slot as SUBMITTING */
+	skb_dma->rx_state = BAM_DMUX_RX_SLOT_SUBMITTING;
+	spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+	/* 4. Buffer allocation (outside spinlock) */
+	if (!skb_dma->skb) {
+		skb = __netdev_alloc_skb(NULL, BAM_DMUX_BUFFER_SIZE, gfp);
+		if (!skb)
+			goto err_free_slot;
+		skb_put(skb, BAM_DMUX_BUFFER_SIZE);
+		skb_dma->skb = skb;
+		newly_allocated = true;
+	}
+
+	/* 5. DMA mapping (outside spinlock) */
+	if (!skb_dma->addr) {
+		if (!bam_dmux_skb_dma_map(skb_dma, DMA_FROM_DEVICE))
+			goto err_free_slot;
+	}
+
+	/* 6. Reacquire rx_lock: verify not tearing down and channel still active */
+	spin_lock_irqsave(&dmux->rx_lock, flags);
+	if (dmux->rx_tearing_down || !READ_ONCE(dmux->pc_state) || !dmux->rx) {
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
+		goto err_unmap_free;
+	}
 
 	desc = dmaengine_prep_slave_single(dmux->rx, skb_dma->addr,
 					   skb_dma->skb->len, DMA_DEV_TO_MEM,
 					   DMA_PREP_INTERRUPT);
 	if (!desc) {
 		dev_err(dmux->dev, "Failed to prepare RX DMA buffer\n");
-		return false;
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
+		goto err_unmap_free;
 	}
 
 	desc->callback = bam_dmux_rx_callback;
 	desc->callback_param = skb_dma;
-	desc->cookie = dmaengine_submit(desc);
-	return true;
-}
-
-static bool bam_dmux_skb_dma_queue_rx(struct bam_dmux_skb_dma *skb_dma, gfp_t gfp)
-{
-	if (!skb_dma->skb) {
-		skb_dma->skb = __netdev_alloc_skb(NULL, BAM_DMUX_BUFFER_SIZE, gfp);
-		if (!skb_dma->skb)
-			return false;
-		skb_put(skb_dma->skb, BAM_DMUX_BUFFER_SIZE);
+	skb_dma->cookie = dmaengine_submit(desc);
+	if (dma_submit_error(skb_dma->cookie)) {
+		dev_err(dmux->dev, "Failed to submit RX DMA descriptor: %d\n", skb_dma->cookie);
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
+		goto err_unmap_free;
 	}
 
-	return bam_dmux_skb_dma_map(skb_dma, DMA_FROM_DEVICE) &&
-	       bam_dmux_skb_dma_submit_rx(skb_dma);
+	/* 7. Successfully submitted: transition to SUBMITTED */
+	skb_dma->rx_state = BAM_DMUX_RX_SLOT_SUBMITTED;
+	dmux->rx_submit_count++;
+	if (is_rearm)
+		dmux->rx_rearm_count++;
+	atomic_inc(&dmux->rx_queued_buffers);
+	spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+	/* 8. Decrement rx_active_submitters and wake waiters */
+	if (atomic_dec_and_test(&dmux->rx_active_submitters))
+		wake_up_all(&dmux->rx_submit_wait);
+
+	return true;
+
+err_unmap_free:
+	/* Failure after DMA mapping: unmap to prevent DMA mapping corruption */
+	bam_dmux_skb_dma_unmap(skb_dma, DMA_FROM_DEVICE);
+
+err_free_slot:
+	/* If buffer was allocated in this call and abandoned, free it */
+	if (newly_allocated && skb_dma->skb) {
+		dev_kfree_skb_any(skb_dma->skb);
+		skb_dma->skb = NULL;
+	}
+
+	spin_lock_irqsave(&dmux->rx_lock, flags);
+	skb_dma->rx_state = BAM_DMUX_RX_SLOT_FREE;
+	dmux->rx_submit_failed++;
+	spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+	if (atomic_dec_and_test(&dmux->rx_active_submitters))
+		wake_up_all(&dmux->rx_submit_wait);
+
+	return false;
 }
 
 static void bam_dmux_cmd_data(struct bam_dmux_skb_dma *skb_dma)
@@ -536,7 +1197,11 @@ static void bam_dmux_cmd_data(struct bam_dmux_skb_dma *skb_dma)
 		break;
 	}
 
+	DEV_STATS_INC(netdev, rx_packets);
+	DEV_STATS_ADD(netdev, rx_bytes, skb->len);
+
 	netif_receive_skb(skb);
+	pm_runtime_mark_last_busy(dmux->dev);
 }
 
 static void bam_dmux_cmd_open(struct bam_dmux *dmux, struct bam_dmux_hdr *hdr)
@@ -545,10 +1210,17 @@ static void bam_dmux_cmd_open(struct bam_dmux *dmux, struct bam_dmux_hdr *hdr)
 
 	dev_dbg(dmux->dev, "open channel: %u\n", hdr->ch);
 
-	if (__test_and_set_bit(hdr->ch, dmux->remote_channels)) {
+	/*
+	 * The channel may already be marked open if the modem re-issued
+	 * CMD_OPEN without a matching CMD_CLOSE -- e.g. after a modem-internal
+	 * restart that the AP did not observe as an SSR, so bam_dmux_power_off()
+	 * never cleared remote_channels.  The netdev can still be detached in
+	 * that case, and bailing out here would leave it detached and silently
+	 * kill the data path.  netif_device_attach() and the netdev-registration
+	 * work are both idempotent, so re-run them instead of returning early.
+	 */
+	if (__test_and_set_bit(hdr->ch, dmux->remote_channels))
 		dev_warn(dmux->dev, "Channel already open: %u\n", hdr->ch);
-		return;
-	}
 
 	if (netdev) {
 		netif_device_attach(netdev);
@@ -578,9 +1250,26 @@ static void bam_dmux_rx_callback(void *data)
 	struct bam_dmux_skb_dma *skb_dma = data;
 	struct bam_dmux *dmux = skb_dma->dmux;
 	struct sk_buff *skb = skb_dma->skb;
-	struct bam_dmux_hdr *hdr = (struct bam_dmux_hdr *)skb->data;
+	struct bam_dmux_hdr *hdr;
+	unsigned long flags;
+	bool active;
 
+	/* 1. Track active callback to prevent power-off race */
+	atomic_inc(&dmux->rx_active_callbacks);
+
+	/* 2. Transition SUBMITTED -> COMPLETING */
+	spin_lock_irqsave(&dmux->rx_lock, flags);
+	skb_dma->rx_state = BAM_DMUX_RX_SLOT_COMPLETING;
+	dmux->rx_callback_count++;
+	dmux->rx_last_callback_ns = ktime_get_boottime_ns();
+	if (atomic_dec_return(&dmux->rx_queued_buffers) < 0)
+		atomic64_inc(&dmux->rx_negative_queue_count);
+	spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+	/* 3. Unmap and process */
 	bam_dmux_skb_dma_unmap(skb_dma, DMA_FROM_DEVICE);
+
+	hdr = (struct bam_dmux_hdr *)skb->data;
 
 	if (hdr->magic != BAM_DMUX_HDR_MAGIC) {
 		dev_err(dmux->dev, "Invalid magic in header: %#x\n", hdr->magic);
@@ -594,24 +1283,308 @@ static void bam_dmux_rx_callback(void *data)
 
 	switch (hdr->cmd) {
 	case BAM_DMUX_CMD_DATA:
+		dmux->cmd_data_count++;
 		bam_dmux_cmd_data(skb_dma);
 		break;
 	case BAM_DMUX_CMD_OPEN:
+		dmux->cmd_open_count++;
+		dev_info(dmux->dev, "bam_dmux: received CMD_OPEN (1) on channel %u\n", hdr->ch);
 		bam_dmux_cmd_open(dmux, hdr);
 		break;
 	case BAM_DMUX_CMD_CLOSE:
+		dmux->cmd_close_count++;
+		dev_info(dmux->dev, "bam_dmux: received CMD_CLOSE (2) on channel %u\n", hdr->ch);
 		bam_dmux_cmd_close(dmux, hdr);
 		break;
+	case BAM_DMUX_CMD_STATUS:
+		dmux->cmd_status_count++;
+		dev_info(dmux->dev, "bam_dmux: received CMD_STATUS (3) on channel %u\n", hdr->ch);
+		break;
+	case BAM_DMUX_CMD_OPEN_NO_A2_PC:
+		dmux->cmd_open_no_a2_pc_count++;
+		dmux->a2_pc_disabled = true;
+		dev_info(dmux->dev, "bam_dmux: received CMD_OPEN_NO_A2_PC (4) on channel %u\n", hdr->ch);
+		bam_dmux_cmd_open(dmux, hdr);
+		break;
 	default:
+		dmux->cmd_unknown_count++;
 		dev_err(dmux->dev, "Unsupported command %u on channel %u\n",
 			hdr->cmd, hdr->ch);
 		break;
 	}
 
 out:
-	if (bam_dmux_skb_dma_queue_rx(skb_dma, GFP_ATOMIC))
-		dma_async_issue_pending(dmux->rx);
+	/* 4. Transition COMPLETING -> HANDLED */
+	spin_lock_irqsave(&dmux->rx_lock, flags);
+	skb_dma->rx_state = BAM_DMUX_RX_SLOT_HANDLED;
+	active = READ_ONCE(dmux->pc_state) && dmux->rx;
+	spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+	/* 5. Immediate replenishment via unified submit */
+	if (active) {
+		if (bam_dmux_rx_slot_submit(skb_dma, GFP_ATOMIC, false)) {
+			/*
+			 * Must run outside rx_lock: dma_async_issue_pending()
+			 * reaches bam_start_dma(), which calls
+			 * pm_runtime_get_sync() and can sleep. dmux->rx stays
+			 * valid because power_off() drains rx_active_callbacks
+			 * before releasing the channel.
+			 */
+			dma_async_issue_pending(dmux->rx);
+		}
+	} else {
+		spin_lock_irqsave(&dmux->rx_lock, flags);
+		skb_dma->rx_state = BAM_DMUX_RX_SLOT_FREE;
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
+	}
+
+	/* 6. Release active callback tracking and wake any waiting power-off */
+	if (atomic_dec_and_test(&dmux->rx_active_callbacks))
+		wake_up_all(&dmux->rx_callback_wait);
 }
+
+static void bam_dmux_rx_rearm_work_func(struct work_struct *work)
+{
+	struct bam_dmux *dmux = container_of(work, struct bam_dmux, rx_rearm_work.work);
+	unsigned long flags;
+	int i, rearmed = 0;
+
+	if (!READ_ONCE(dmux->pc_state))
+		return;
+
+	for (i = 0; i < BAM_DMUX_NUM_SKB; i++) {
+		struct bam_dmux_skb_dma *skb_dma = &dmux->rx_skbs[i];
+
+		spin_lock_irqsave(&dmux->rx_lock, flags);
+		if (!READ_ONCE(dmux->pc_state) || !dmux->rx) {
+			spin_unlock_irqrestore(&dmux->rx_lock, flags);
+			return;
+		}
+
+		/* Only FREE slots may be rearmed. Never touch SUBMITTING,
+		 * SUBMITTED, COMPLETING, or HANDLED slots.
+		 */
+		if (skb_dma->rx_state != BAM_DMUX_RX_SLOT_FREE) {
+			spin_unlock_irqrestore(&dmux->rx_lock, flags);
+			continue;
+		}
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+		/* Re-arm via unified submit function */
+		if (bam_dmux_rx_slot_submit(skb_dma, GFP_ATOMIC, true))
+			rearmed++;
+	}
+
+	if (rearmed) {
+		/*
+		 * Outside rx_lock: dma_async_issue_pending() may sleep in
+		 * pm_runtime_get_sync(). power_off() cancels this work
+		 * synchronously before releasing dmux->rx, so it stays valid.
+		 */
+		dma_async_issue_pending(dmux->rx);
+
+		dev_dbg(dmux->dev, "bam_dmux: rearmed %d RX buffers (queued=%d)\n",
+			rearmed, atomic_read(&dmux->rx_queued_buffers));
+	}
+
+	if (READ_ONCE(dmux->pc_state))
+		schedule_delayed_work(&dmux->rx_rearm_work, msecs_to_jiffies(200));
+}
+
+static void bam_dmux_pm_restart(struct bam_dmux *dmux);
+static bool bam_dmux_power_on(struct bam_dmux *dmux);
+
+/*
+ * bam_dmux_rx_watchdog_func - Polling-mode RX fallback (Android parity).
+ *
+ * Fires every 100ms. If the RX ring has drained (queued=0) and no callback
+ * has fired for 200ms, rearms all FREE/HANDLED slots and kicks the DMA
+ * engine. This catches the case where a DMA interrupt was missed during a
+ * power transition.
+ *
+ * Equivalent to Android's rx_timer_work_func polling loop, but simpler:
+ * it only fires when the ring is drained, not continuously.
+ *
+ * NOTE (Doc 147): this watchdog did NOT fire during the measured data stalls,
+ * so a missed RX interrupt is not what causes them. The ring was armed with
+ * buffers queued and the modem delivered nothing. Do not attribute stalls to
+ * this path without first checking for the "rx watchdog" log line.
+ *
+ * The "~900s" figure that used to appear here is retracted: measured stall
+ * onsets are ~90s and ~180s after boot, and there is no fixed timer.
+ */
+static void bam_dmux_rx_watchdog_func(struct work_struct *work)
+{
+	struct bam_dmux *dmux = container_of(to_delayed_work(work),
+					    struct bam_dmux, rx_watchdog_work);
+	u64 now_ns, last_cb_ago_ms = 0;
+	int i, rearmed = 0;
+
+	now_ns = ktime_get_boottime_ns();
+
+	if (READ_ONCE(dmux->in_teardown))
+		return;
+
+	/*
+	 * Quiesced: the modem is power-collapsed, so the BAM -- which lives in
+	 * the modem's power domain -- must not be touched. bam_dmux_pm_quiesce()
+	 * disarmed the ring on purpose and the only thing that rearms it is the
+	 * PC-line assert edge. pc_state is updated solely from the pc_irq edge
+	 * handler, so if the wire is asserted while pc_state says otherwise, the
+	 * assert edge was lost and the driver would otherwise stay quiesced
+	 * forever. Resync only against the hardware level, never on a guess.
+	 */
+	/*
+	 * Reconcile pc_state with the wire before choosing a branch.  pc_state
+	 * only tracks pc_irq EDGES, so a dropped edge leaves it stale-high while
+	 * the modem is collapsed -- and the branch below would then never read
+	 * the wire at all.  That state is the highest-rate pc-ack timeout class:
+	 * 10 of 25 resumes time out (40.0 %) against 2.3 % when the wire is
+	 * high.  Trust the wire, never the cached edge.  The reconcile only
+	 * clears the cache; the resync path below re-reads the line under
+	 * state_lock and acts only if it is actually asserted, so a momentary
+	 * low during a legitimate transition is harmless.
+	 */
+	if (READ_ONCE(dmux->pc_state) && !bam_dmux_pc_line_asserted(dmux)) {
+		dev_warn(dmux->dev,
+			 "bam_dmux: RX watchdog: pc_state=1 but pc line low (stale edge), reconciling\n");
+		/*
+		 * The deassert really happened -- the wire is low -- and
+		 * pc_irq() would have toggled the ack for it (the deassert branch
+		 * at :1990).  Re-check under state_lock and ack, exactly as the
+		 * lost-edge path below does for a missed assert.  Without this
+		 * the AP's ack toggle is left ONE SHORT: the modem never sees its
+		 * deassert acknowledged, its a2_task waits, and it asserts
+		 * ~15 s later (a2_task.c:3179).  Measured on the live boot: 8 of
+		 * 8 a2_task.c:3179 fatals follow a stale edge by 15.0-25.7 s,
+		 * six of them at 15.0-15.1 s; the only stale edges with no fatal
+		 * are the benign ones at a restart instant.
+		 */
+		mutex_lock(&dmux->state_lock);
+		if (READ_ONCE(dmux->pc_state) &&
+		    !bam_dmux_pc_line_asserted(dmux)) {
+			WRITE_ONCE(dmux->pc_state, false);
+			bam_dmux_pc_ack(dmux);
+		}
+		mutex_unlock(&dmux->state_lock);
+	}
+
+	if (!READ_ONCE(dmux->pc_state)) {
+		bool line = bam_dmux_pc_line_asserted(dmux);
+		bool resynced = false;
+
+		if (line) {
+			mutex_lock(&dmux->state_lock);
+			/*
+			 * Re-check everything under state_lock: rx/tx are only
+			 * released while holding it, so they cannot vanish
+			 * between this test and the rebuild below.
+			 */
+			if (!READ_ONCE(dmux->pc_state) &&
+			    !READ_ONCE(dmux->in_teardown) &&
+			    bam_dmux_pc_line_asserted(dmux)) {
+				if (!dmux->rx || !dmux->tx) {
+					/*
+					 * The modem is awake but the BAM channels
+					 * were released by an SSR teardown and never
+					 * rebuilt -- the powerup work ran before the
+					 * modem was ready (or its assert edge was
+					 * lost, which is what this resync exists
+					 * for).  Nothing else can recover this:
+					 * bam_dmux_pc_irq()'s rebuild path needs a
+					 * rising edge that has already been missed,
+					 * and bam_dmux_runtime_resume() only reports
+					 * the channels are missing.  Rebuild here.
+					 */
+					dev_warn(dmux->dev,
+						 "bam_dmux: RX watchdog: modem awake (pc line asserted) but no channels, rebuilding\n");
+					WRITE_ONCE(dmux->pm_suspend_start_ns, 0);
+					WRITE_ONCE(dmux->pc_state, true);
+					if (bam_dmux_power_on(dmux)) {
+						bam_dmux_pc_ack(dmux);
+						pm_runtime_set_active(dmux->dev);
+						dmux->pc_resync_count++;
+						dmux->pc_quiesce_ns = 0;
+						dmux->pc_quiesce_log_s = 0;
+						resynced = true;
+					} else {
+						WRITE_ONCE(dmux->pc_state, false);
+					}
+				} else {
+					dev_warn(dmux->dev,
+						 "bam_dmux: RX watchdog: PC line asserted while pc_state=0 (lost edge), resyncing\n");
+					WRITE_ONCE(dmux->pm_suspend_start_ns, 0);
+					WRITE_ONCE(dmux->pc_state, true);
+					bam_dmux_pm_restart(dmux);
+					bam_dmux_pc_ack(dmux);
+					dmux->pc_resync_count++;
+					dmux->pc_quiesce_ns = 0;
+					dmux->pc_quiesce_log_s = 0;
+					resynced = true;
+				}
+			}
+			mutex_unlock(&dmux->state_lock);
+
+			if (resynced) {
+				complete_all(&dmux->pc_ack_completion);
+				wake_up_all(&dmux->pc_wait);
+			}
+		}
+
+		if (!resynced && dmux->pc_quiesce_ns) {
+			u64 q_s = div_u64(now_ns - dmux->pc_quiesce_ns,
+					  1000000000ULL);
+
+			if (q_s >= dmux->pc_quiesce_log_s + 60) {
+				dmux->pc_quiesce_log_s = q_s;
+				dev_warn(dmux->dev,
+					 "bam_dmux: RX watchdog: quiesced %llus (pc_state=0, pc_line=%d, rx=%s, ring disarmed)\n",
+					 q_s, line,
+					 dmux->rx ? "held" : "released");
+			}
+		}
+		goto reschedule;
+	}
+
+	if (!dmux->rx || dmux->rx_tearing_down)
+		goto reschedule;
+
+	if (dmux->rx_last_callback_ns)
+		last_cb_ago_ms = div_u64(now_ns - dmux->rx_last_callback_ns,
+					1000000);
+
+	/* Only intervene if ring is empty and no callback for 200ms */
+	if (atomic_read(&dmux->rx_queued_buffers) > 0 || last_cb_ago_ms < 200)
+		goto reschedule;
+
+	dev_warn(dmux->dev,
+		 "rx watchdog: ring drained (queued=0, last_cb=%llums ago), rearming\n",
+		 last_cb_ago_ms);
+
+	for (i = 0; i < BAM_DMUX_NUM_SKB; i++) {
+		struct bam_dmux_skb_dma *skb_dma = &dmux->rx_skbs[i];
+
+		if (skb_dma->rx_state == BAM_DMUX_RX_SLOT_FREE ||
+		    skb_dma->rx_state == BAM_DMUX_RX_SLOT_HANDLED) {
+			if (bam_dmux_rx_slot_submit(skb_dma, GFP_ATOMIC, true))
+				rearmed++;
+		}
+	}
+
+	if (rearmed) {
+		dma_async_issue_pending(dmux->rx);
+		dev_info(dmux->dev, "rx watchdog: rearmed %d slots\n", rearmed);
+	}
+
+reschedule:
+	if (!READ_ONCE(dmux->in_teardown))
+		schedule_delayed_work(&dmux->rx_watchdog_work,
+				      msecs_to_jiffies(100));
+}
+
+static void bam_dmux_power_off(struct bam_dmux *dmux);
+
+static void bam_dmux_ssr_teardown(struct bam_dmux *dmux);
 
 static bool bam_dmux_power_on(struct bam_dmux *dmux)
 {
@@ -620,77 +1593,582 @@ static bool bam_dmux_power_on(struct bam_dmux *dmux)
 		.direction = DMA_DEV_TO_MEM,
 		.src_maxburst = BAM_DMUX_BUFFER_SIZE,
 	};
+	struct dma_slave_config dma_tx_conf = {
+		.direction = DMA_MEM_TO_DEV,
+		.dst_maxburst = BAM_DMUX_BUFFER_SIZE,
+	};
+	unsigned long flags;
 	int i;
 
-	dmux->rx = dma_request_chan(dev, "rx");
-	if (IS_ERR(dmux->rx)) {
-		dev_err(dev, "Failed to request RX DMA channel: %pe\n", dmux->rx);
-		dmux->rx = NULL;
-		return false;
+	/*
+	 * Release channels that a previous teardown deferred.  power_on() is
+	 * only ever reached with the modem awake (every caller gates on the
+	 * power-control line), so the BAM is powered and bam_free_chan()'s
+	 * register writes are safe here.  This is the same "release on the
+	 * wake path" pattern bam_dmux_pm_restart() already uses.
+	 */
+	if (dmux->rx_deferred) {
+		dma_release_channel(dmux->rx_deferred);
+		dmux->rx_deferred = NULL;
+	}
+	if (dmux->tx_deferred) {
+		dma_release_channel(dmux->tx_deferred);
+		dmux->tx_deferred = NULL;
+	}
+
+	if (!dmux->rx) {
+		dmux->rx = dma_request_chan(dev, "rx");
+		if (IS_ERR(dmux->rx)) {
+			dev_err(dev, "Failed to request RX DMA channel: %pe\n", dmux->rx);
+			dmux->rx = NULL;
+			return false;
+		}
 	}
 	dmaengine_slave_config(dmux->rx, &dma_rx_conf);
 
-	for (i = 0; i < BAM_DMUX_NUM_SKB; i++) {
-		if (!bam_dmux_skb_dma_queue_rx(&dmux->rx_skbs[i], GFP_KERNEL))
+	if (!dmux->tx) {
+		dmux->tx = dma_request_chan(dev, "tx");
+		if (IS_ERR(dmux->tx)) {
+			dev_err(dev, "Failed to request TX DMA channel: %pe\n", dmux->tx);
+			dmux->tx = NULL;
+			bam_dmux_power_off(dmux);
 			return false;
+		}
 	}
-	dma_async_issue_pending(dmux->rx);
+	dmaengine_slave_config(dmux->tx, &dma_tx_conf);
+
+	/* Clear rx_tearing_down and bump generation counter under rx_lock */
+	spin_lock_irqsave(&dmux->rx_lock, flags);
+	dmux->rx_tearing_down = false;
+	dmux->chan_gen++;
+	spin_unlock_irqrestore(&dmux->rx_lock, flags);
+	WRITE_ONCE(dmux->in_teardown, false);
+
+	dmux->pc_quiesce_ns = 0;
+	dmux->pc_quiesce_log_s = 0;
+
+	for (i = 0; i < BAM_DMUX_NUM_SKB; i++) {
+		struct bam_dmux_skb_dma *skb_dma = &dmux->rx_skbs[i];
+
+		spin_lock_irqsave(&dmux->rx_lock, flags);
+		skb_dma->rx_state = BAM_DMUX_RX_SLOT_FREE;
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+		if (!bam_dmux_rx_slot_submit(skb_dma, GFP_KERNEL, false)) {
+			bam_dmux_power_off(dmux);
+			return false;
+		}
+	}
+
+	if (!bam_dmux_check_invariants(dmux)) {
+		dev_err(dev, "bam_dmux: RX invariant check failed in power_on\n");
+		bam_dmux_power_off(dmux);
+		return false;
+	}
+
+	if (READ_ONCE(dmux->pc_state) && dmux->rx) {
+		schedule_delayed_work(&dmux->rx_rearm_work, msecs_to_jiffies(200));
+		schedule_delayed_work(&dmux->rx_watchdog_work, msecs_to_jiffies(100));
+		/* Outside rx_lock: see the note in bam_dmux_rx_callback(). */
+		dma_async_issue_pending(dmux->rx);
+	}
 
 	return true;
 }
 
-static void bam_dmux_free_skbs(struct bam_dmux_skb_dma skbs[],
-			       enum dma_data_direction dir)
+/*
+ * bam_dmux_account_deferred_wipe - Count a deferred-TX bitmap about to be
+ * discarded (patch 811 diagnostics).
+ *
+ * The two callers that throw deferred work away -- bam_dmux_power_off() (SSR,
+ * where dropping is correct) and bam_dmux_pm_restart() (an A2 wake, where it
+ * is not) -- call this just before zeroing tx_deferred_skb, while the slots
+ * are still populated.  tx_defer_wiped_live counts real packets destroyed;
+ * tx_defer_wiped minus tx_defer_wiped_live counts stale bits.
+ */
+static void bam_dmux_account_deferred_wipe(struct bam_dmux *dmux,
+					   unsigned long bits)
+{
+	int i;
+
+	if (!bits)
+		return;
+
+	atomic64_add(hweight_long(bits), &dmux->tx_defer_wiped);
+	for_each_set_bit(i, &bits, BAM_DMUX_NUM_SKB)
+		if (dmux->tx_skbs[i].skb)
+			atomic64_inc(&dmux->tx_defer_wiped_live);
+}
+
+static void bam_dmux_free_skbs_except(struct bam_dmux_skb_dma skbs[],
+				      enum dma_data_direction dir,
+				      unsigned long keep)
 {
 	int i;
 
 	for (i = 0; i < BAM_DMUX_NUM_SKB; i++) {
 		struct bam_dmux_skb_dma *skb_dma = &skbs[i];
 
+		if (test_bit(i, &keep))
+			continue;
 		if (skb_dma->addr)
 			bam_dmux_skb_dma_unmap(skb_dma, dir);
 		if (skb_dma->skb) {
 			dev_kfree_skb(skb_dma->skb);
 			skb_dma->skb = NULL;
+			/*
+			 * Every skb sitting in tx_skbs[] holds exactly one
+			 * runtime-PM reference, taken by bam_dmux_start_xmit()
+			 * or bam_dmux_send_cmd() and normally released by
+			 * bam_dmux_tx_done() from the DMA completion callback.
+			 * Dropping the skb here means that callback will never
+			 * run for it, so release the reference explicitly.
+			 * Without this the count leaks one per dropped skb and
+			 * pins pm_usage_count above zero, which stops
+			 * autosuspend -- and with it the SMSM_A2_POWER_CONTROL
+			 * release -- permanently.
+			 */
+			if (dir == DMA_TO_DEVICE) {
+				pm_runtime_mark_last_busy(skb_dma->dmux->dev);
+				pm_runtime_put_autosuspend(skb_dma->dmux->dev);
+			}
 		}
 	}
 }
 
+static void bam_dmux_free_skbs(struct bam_dmux_skb_dma skbs[],
+			       enum dma_data_direction dir)
+{
+	bam_dmux_free_skbs_except(skbs, dir, 0);
+}
+
 static void bam_dmux_power_off(struct bam_dmux *dmux)
 {
+	unsigned long flags;
+	int i;
+
+	/* 1. Idempotency check: if already torn down, return immediately */
+	spin_lock_irqsave(&dmux->rx_lock, flags);
+	if (dmux->rx_tearing_down && !dmux->rx && !dmux->tx) {
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
+		return;
+	}
+	dmux->rx_tearing_down = true;
+	spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+	/*
+	 * 2. Cancel rearm work synchronously, watchdog NON-BLOCKING.
+	 *
+	 * bam_dmux_power_off() is always reached under state_lock: from the SSR
+	 * teardown work (under state_lock, via bam_dmux_ssr_teardown), from the
+	 * SSR powerup work, from bam_dmux_pc_irq() (:1903 -> :1911, :1934) and
+	 * from bam_dmux_power_on()'s error paths (:1450, :1474, :1481).  So a
+	 * synchronous cancel of rx_watchdog_work here has the same ABBA as
+	 * bam_dmux_pm_quiesce(): the caller holds state_lock and the watchdog
+	 * wants it at :1309.  Make it non-blocking; state_lock already provides
+	 * the mutual exclusion, and the watchdog re-checks under the lock.
+	 *
+	 * rx_rearm_work must stay SYNCHRONOUS: it does NOT take state_lock, so it
+	 * is not excluded by the mutex and must be drained before the DMA channels
+	 * are terminated and released below.
+	 */
+	cancel_delayed_work_sync(&dmux->rx_rearm_work);
+	cancel_delayed_work(&dmux->rx_watchdog_work);
+
+	/* 3. Drain submitters; no DMA termination yet to prevent racing with prep/submit */
+	wait_event(dmux->rx_submit_wait,
+		   atomic_read(&dmux->rx_active_submitters) == 0);
+
+	/* 4. Terminate RX DMA; defer the release to a powered-modem context. */
+	if (dmux->rx) {
+		dmaengine_terminate_sync(dmux->rx);
+		dmux->rx_deferred = dmux->rx;
+		spin_lock_irqsave(&dmux->rx_lock, flags);
+		dmux->rx = NULL;
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
+	}
+
+	/* 5. Wait for any in-flight RX callbacks to complete */
+	wait_event(dmux->rx_callback_wait,
+		   atomic_read(&dmux->rx_active_callbacks) == 0);
+
+	/* 6. Terminate TX DMA; defer the release to a powered-modem context. */
 	if (dmux->tx) {
 		dmaengine_terminate_sync(dmux->tx);
-		dma_release_channel(dmux->tx);
+		dmux->tx_deferred = dmux->tx;
+		spin_lock_irqsave(&dmux->rx_lock, flags);
 		dmux->tx = NULL;
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
 	}
+
+	/* Bump generation counter so concurrent runtime_resume() detects change */
+	spin_lock_irqsave(&dmux->rx_lock, flags);
+	dmux->chan_gen++;
+	spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+	/* 7. Reset RX slot states to FREE while preserving cached SKB allocations & DMA mappings */
+	spin_lock_irqsave(&dmux->rx_lock, flags);
+	for (i = 0; i < BAM_DMUX_NUM_SKB; i++) {
+		struct bam_dmux_skb_dma *skb_dma = &dmux->rx_skbs[i];
+
+		skb_dma->rx_state = BAM_DMUX_RX_SLOT_FREE;
+	}
+	atomic_set(&dmux->rx_queued_buffers, 0);
+	spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+	/* Cancel delayed retry work synchronously before clearing tx_deferred_skb and freeing TX buffers */
+	cancel_delayed_work_sync(&dmux->tx_retry_work);
+	bam_dmux_account_deferred_wipe(dmux,
+				       atomic_long_read(&dmux->tx_deferred_skb));
+	atomic_long_set(&dmux->tx_deferred_skb, 0);
+	bam_dmux_free_skbs(dmux->tx_skbs, DMA_TO_DEVICE);
+	dmux->tx_next_skb = 0;
+	bitmap_zero(dmux->remote_channels, BAM_DMUX_NUM_CH);
+
+	/* 9. Reset A2 power collapse disabled flag on power off */
+	dmux->a2_pc_disabled = false;
+}
+
+/*
+ * bam_dmux_pm_quiesce - Lightweight power-down for normal A2 power cycles.
+ *
+ * Terminates DMA on both channels but does NOT release them, preserving
+ * the DMA mappings and SKB allocations for fast rearm on wake. This
+ * matches the Android pattern where ul_powerdown() just votes via SMSM
+ * and never releases the SPS connection — only disconnect_to_bam()
+ * (called during SSR) releases the connection.
+ *
+ * Called from bam_dmux_pc_irq() on the sleep transition when NOT in
+ * teardown (i.e., normal power collapse, not SSR or driver remove).
+ */
+static void bam_dmux_pm_quiesce(struct bam_dmux *dmux)
+{
+	unsigned long flags;
+	int i;
+
+	/* 1. Idempotency check: if already tearing down, return */
+	spin_lock_irqsave(&dmux->rx_lock, flags);
+	if (dmux->rx_tearing_down) {
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
+		return;
+	}
+	dmux->rx_tearing_down = true;
+	spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+	/*
+	 * 2. Cancel periodic work.
+	 *
+	 * rx_rearm_work stays SYNCHRONOUS: it submits RX buffers and does NOT
+	 * take state_lock, so an async cancel would let it touch the DMA channels
+	 * concurrently with the teardown below.
+	 *
+	 * rx_watchdog_work must be NON-BLOCKING (patch 820).  bam_dmux_pm_quiesce()
+	 * has exactly ONE caller -- bam_dmux_pc_irq() at :1936 -- and that caller
+	 * holds state_lock from :1903.  bam_dmux_rx_watchdog_func() acquires the
+	 * SAME lock at :1309, so a synchronous cancel here deadlocks whenever the
+	 * watchdog is already running and waiting for that mutex: pc_irq waits for
+	 * the watchdog, and the watchdog waits for pc_irq's lock.  That is a true
+	 * ABBA on a single mutex, and it is exercised on EVERY normal power
+	 * collapse (pc_irq ran 327 times in 1353.6 s = ~7 collapses/min).  No
+	 * synchronous cancel is needed: the watchdog is mutually excluded by
+	 * state_lock and re-checks pc_state, in_teardown and the actual line level
+	 * under that lock at :1315-:1317.
+	 */
+	cancel_delayed_work_sync(&dmux->rx_rearm_work);
+	cancel_delayed_work(&dmux->rx_watchdog_work);
+
+	/* 3. Drain submitters; no DMA termination yet to prevent racing
+	 * with prep/submit that is outside the spinlock.
+	 */
+	wait_event(dmux->rx_submit_wait,
+		   atomic_read(&dmux->rx_active_submitters) == 0);
+
+	/* 4. Terminate RX DMA (flush pending transfers) but do NOT release */
+	if (dmux->rx)
+		dmaengine_terminate_sync(dmux->rx);
+
+	/* 5. Wait for any in-flight RX callbacks to complete */
+	wait_event(dmux->rx_callback_wait,
+		   atomic_read(&dmux->rx_active_callbacks) == 0);
+
+	/* 6. Terminate TX DMA but do NOT release */
+	if (dmux->tx)
+		dmaengine_terminate_sync(dmux->tx);
+
+	/* 7. Bump generation counter and reset RX slot states to FREE */
+	spin_lock_irqsave(&dmux->rx_lock, flags);
+	dmux->chan_gen++;
+	for (i = 0; i < BAM_DMUX_NUM_SKB; i++)
+		dmux->rx_skbs[i].rx_state = BAM_DMUX_RX_SLOT_FREE;
+	atomic_set(&dmux->rx_queued_buffers, 0);
+	spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+	/* Do NOT free TX skbs, clear remote_channels, or reset a2_pc_disabled.
+	 * Those are SSR-only operations done in bam_dmux_power_off().
+	 */
+
+	/*
+	 * 8. Record the quiesce instant and keep the RX monitor alive. The work
+	 * was cancelled above to avoid racing this teardown, but it must keep
+	 * running afterwards: it is the only place that can notice a lost
+	 * PC-line assert edge and resync. It refuses to touch the ring while
+	 * pc_state is false, so leaving it scheduled is safe.
+	 */
+	dmux->pc_quiesce_ns = ktime_get_boottime_ns();
+	dmux->pc_quiesce_log_s = 0;
+	schedule_delayed_work(&dmux->rx_watchdog_work, msecs_to_jiffies(100));
+}
+
+/*
+ * bam_dmux_dma_config - (Re)apply the slave configuration for both channels.
+ *
+ * Mirrors the configuration done in bam_dmux_power_on(). Needed after a
+ * channel rebuild because bam_alloc_chan() only re-programs the global BAM
+ * registers; the per-channel burst threshold is applied by
+ * bam_apply_new_config() the first time a descriptor is started, and that
+ * only runs while bchan->reconfigure is set.
+ */
+static void bam_dmux_dma_config(struct bam_dmux *dmux)
+{
+	struct dma_slave_config dma_rx_conf = {
+		.direction = DMA_DEV_TO_MEM,
+		.src_maxburst = BAM_DMUX_BUFFER_SIZE,
+	};
+	struct dma_slave_config dma_tx_conf = {
+		.direction = DMA_MEM_TO_DEV,
+		.dst_maxburst = BAM_DMUX_BUFFER_SIZE,
+	};
+
+	dmaengine_slave_config(dmux->rx, &dma_rx_conf);
+	dmaengine_slave_config(dmux->tx, &dma_tx_conf);
+}
+
+/*
+ * bam_dmux_dma_release - Terminate and release both DMA channels.
+ *
+ * The BAM instance used by bam-dmux is declared "qcom,powered-remotely", i.e.
+ * it lives in the modem's power domain. An A2 power collapse therefore resets
+ * every global BAM register (BAM_CTRL, BAM_IRQ_EN, the IRQ masks and the
+ * descriptor thresholds) back to its power-on default, while the AP-side
+ * dma_chan objects survive untouched.
+ *
+ * Dropping both channels is the only way to make the DMAengine driver
+ * re-program that global state: bam_free_chan() issues BAM_SW_RST when the
+ * last channel goes away, and bam_alloc_chan() calls bam_reset() when the
+ * first one is requested again. Without this the pipe itself may be enabled
+ * by bam_chan_init_hw() but the BAM as a whole stays disabled, so submitted
+ * descriptors are never consumed and no completion interrupt ever arrives.
+ *
+ * bam_free_chan() refuses to free a channel with descriptors still queued,
+ * so both channels must have been terminated first (bam_dmux_pm_quiesce()
+ * does this).
+ */
+static void bam_dmux_dma_release(struct bam_dmux *dmux)
+{
+	unsigned long flags;
 
 	if (dmux->rx) {
 		dmaengine_terminate_sync(dmux->rx);
 		dma_release_channel(dmux->rx);
+		spin_lock_irqsave(&dmux->rx_lock, flags);
 		dmux->rx = NULL;
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
 	}
 
+	if (dmux->tx) {
+		dmaengine_terminate_sync(dmux->tx);
+		dma_release_channel(dmux->tx);
+		spin_lock_irqsave(&dmux->rx_lock, flags);
+		dmux->tx = NULL;
+		spin_unlock_irqrestore(&dmux->rx_lock, flags);
+	}
+}
+
+/*
+ * bam_dmux_pm_restart - Wake for normal A2 power cycles.
+ *
+ * The RX skb allocations and their DMA mappings are preserved across the
+ * quiesce, but the DMA channels themselves are not usable as-is: the BAM
+ * lost its global register state while the modem was collapsed (see
+ * bam_dmux_dma_release()). Re-submitting descriptors on the surviving
+ * channels leaves the ring permanently full — every slot SUBMITTED, nothing
+ * ever completed, no callback — which is exactly the observed ~900s stall.
+ *
+ * So rebuild the channels the same way the SSR path does, but keep the
+ * BAM-DMUX logical state that a real bam_dmux_power_off() would destroy:
+ * remote_channels[] must survive because the modem does not re-send
+ * CMD_OPEN after an A2 collapse, and neither must a2_pc_disabled.
+ *
+ * Called from bam_dmux_pc_irq() on the wake transition when channels are
+ * still allocated (i.e., normal power collapse, not SSR).
+ */
+static void bam_dmux_pm_restart(struct bam_dmux *dmux)
+{
+	struct device *dev = dmux->dev;
+	unsigned long flags, deferred;
+	int i;
+
+	/* 1. Drop the channels so the next request re-runs bam_reset(). */
+	bam_dmux_dma_release(dmux);
+
+	/*
+	 * 2. The quiesce terminated TX DMA mid-flight. Drop the stale TX
+	 * buffers: bam_dma_terminate_all() frees descriptors without invoking
+	 * their callbacks, so bam_dmux_tx_done() never clears skb_dma->skb and
+	 * bam_dmux_tx_queue() would keep seeing an occupied slot, stop the TX
+	 * queue and return NULL (NETDEV_TX_BUSY) forever. Only
+	 * bam_dmux_tx_callback() re-wakes the queue and it can never fire.
+	 *
+	 * Deferred packets are the exception and must survive. A slot in
+	 * tx_deferred_skb was only DMA-mapped by bam_dmux_netdev_start_xmit(),
+	 * never submitted, so the quiesce never had a descriptor of its own to
+	 * terminate and the mapping is still valid for the rebuilt channel.
+	 * Freeing them here -- which is what this function used to do -- threw
+	 * away the packet that start_xmit() had just deferred while waiting for
+	 * this very wake. bam_dmux_runtime_suspend() refuses to suspend while
+	 * tx_deferred_skb is non-zero (its Guard 1), so a deferred packet is
+	 * always meant to be drained by the wake, not discarded by it.
+	 *
+	 * Measured before this fix (patch 811 telemetry, one boot): 27 packets
+	 * deferred, 27 wiped with a live skb, 0 submitted. A single ping sent
+	 * to a collapsed modem was lost 3/3; the same ping sent while the modem
+	 * was awake was delivered.
+	 */
+	cancel_delayed_work_sync(&dmux->tx_retry_work);
+	deferred = atomic_long_read(&dmux->tx_deferred_skb);
+	atomic64_add(hweight_long(deferred), &dmux->tx_defer_preserved);
+	bam_dmux_free_skbs_except(dmux->tx_skbs, DMA_TO_DEVICE, deferred);
+	/*
+	 * tx_next_skb is deliberately NOT reset: slots named by `deferred` are
+	 * still occupied, so restarting the ring at 0 would hand out an
+	 * occupied slot, stop the TX queue, and wait for a completion that the
+	 * preserved slot has not even been submitted for yet.
+	 */
+
+	/* 3. Re-request both channels and re-apply the slave config. */
+	dmux->rx = dma_request_chan(dev, "rx");
+	if (IS_ERR(dmux->rx)) {
+		dev_err(dev, "pm restart: RX channel request failed: %pe\n",
+			dmux->rx);
+		dmux->rx = NULL;
+		return;
+	}
+
+	dmux->tx = dma_request_chan(dev, "tx");
+	if (IS_ERR(dmux->tx)) {
+		dev_err(dev, "pm restart: TX channel request failed: %pe\n",
+			dmux->tx);
+		dmux->tx = NULL;
+		dma_release_channel(dmux->rx);
+		dmux->rx = NULL;
+		return;
+	}
+	bam_dmux_dma_config(dmux);
+
+	/* 4. Clear tearing down and bump generation counter */
+	spin_lock_irqsave(&dmux->rx_lock, flags);
+	dmux->rx_tearing_down = false;
+	dmux->chan_gen++;
+	/* Reset RX slot states to FREE for rearm */
+	for (i = 0; i < BAM_DMUX_NUM_SKB; i++)
+		dmux->rx_skbs[i].rx_state = BAM_DMUX_RX_SLOT_FREE;
+	atomic_set(&dmux->rx_queued_buffers, 0);
+	spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+	dmux->pc_quiesce_ns = 0;
+	dmux->pc_quiesce_log_s = 0;
+
+	/* 5. Submit all RX slots to rearm the ring */
+	for (i = 0; i < BAM_DMUX_NUM_SKB; i++) {
+		struct bam_dmux_skb_dma *skb_dma = &dmux->rx_skbs[i];
+		bam_dmux_rx_slot_submit(skb_dma, GFP_KERNEL, false);
+	}
+
+	/* 6. Schedule periodic work */
+	schedule_delayed_work(&dmux->rx_rearm_work, msecs_to_jiffies(200));
+	schedule_delayed_work(&dmux->rx_watchdog_work, msecs_to_jiffies(100));
+
+	/* 7. Issue pending DMA to kick the engine */
+	dma_async_issue_pending(dmux->rx);
+
+	/* 8. TX slots were freed above; let the stack retry queued packets */
+	bam_dmux_tx_wake_queues(dmux);
+}
+
+static void bam_dmux_ssr_teardown(struct bam_dmux *dmux)
+{
+	bam_dmux_power_off(dmux);
 	bam_dmux_free_skbs(dmux->rx_skbs, DMA_FROM_DEVICE);
 }
 
 static irqreturn_t bam_dmux_pc_irq(int irq, void *data)
 {
 	struct bam_dmux *dmux = data;
-	bool new_state = !dmux->pc_state;
+	bool new_state;
+	int ret;
 
+	ret = irq_get_irqchip_state(dmux->pc_irq, IRQCHIP_STATE_LINE_LEVEL, &new_state);
+	if (ret)
+		new_state = !READ_ONCE(dmux->pc_state);
+
+	dmux->pc_irq_count++;
 	dev_dbg(dmux->dev, "pc: %u\n", new_state);
 
+	if (new_state == READ_ONCE(dmux->pc_state))
+		return IRQ_HANDLED;
+
+	mutex_lock(&dmux->state_lock);
+	/*
+	 * Re-check under state_lock. While this (nested, threaded) handler
+	 * waited for the lock, the RX watchdog can already have handled the
+	 * same edge: it sees the wire asserted (or low) with pc_state stale,
+	 * takes the lock first and resyncs -- which includes toggling the
+	 * ack. Acking the same edge a second time leaves the modem's A2
+	 * handshake one toggle off and it asserts (a2_power.c:3017 seen 47 ms
+	 * after a "lost edge, resyncing" during a voice call).
+	 */
+	if (new_state == READ_ONCE(dmux->pc_state)) {
+		mutex_unlock(&dmux->state_lock);
+		return IRQ_HANDLED;
+	}
 	if (new_state) {
-		if (bam_dmux_power_on(dmux))
-			bam_dmux_pc_ack(dmux);
-		else
-			bam_dmux_power_off(dmux);
+		WRITE_ONCE(dmux->pm_suspend_start_ns, 0);
+		WRITE_ONCE(dmux->pc_state, true);
+		if (!dmux->rx || !dmux->tx) {
+			/* SSR recovery: channels were released, full rebuild */
+			if (!bam_dmux_power_on(dmux)) {
+				WRITE_ONCE(dmux->pc_state, false);
+				bam_dmux_power_off(dmux);
+				mutex_unlock(&dmux->state_lock);
+				return IRQ_HANDLED;
+			}
+		} else {
+			/* Normal wake: channels still allocated, rearm ring */
+			bam_dmux_pm_restart(dmux);
+		}
+		bam_dmux_pc_ack(dmux);
+		/* Confirmed modem is awake: drain deferred TX packets */
+		if (atomic_long_read(&dmux->tx_deferred_skb) && !READ_ONCE(dmux->in_teardown))
+			queue_pm_work(&dmux->tx_wakeup_work);
 	} else {
-		bam_dmux_power_off(dmux);
+		u64 s_start = READ_ONCE(dmux->pm_suspend_start_ns);
+
+		WRITE_ONCE(dmux->pm_suspend_start_ns, 0);
+		if (s_start) {
+			atomic64_set(&dmux->pm_last_suspend_ms,
+				     div_u64(ktime_get_boottime_ns() - s_start, 1000000));
+			atomic64_inc(&dmux->pm_suspend_completions);
+		}
+		WRITE_ONCE(dmux->pc_state, false);
+		if (READ_ONCE(dmux->in_teardown))
+			bam_dmux_power_off(dmux);
+		else
+			bam_dmux_pm_quiesce(dmux);
 		bam_dmux_pc_ack(dmux);
 	}
+	mutex_unlock(&dmux->state_lock);
 
-	dmux->pc_state = new_state;
+	complete_all(&dmux->pc_ack_completion);
 	wake_up_all(&dmux->pc_wait);
 
 	return IRQ_HANDLED;
@@ -699,7 +2177,16 @@ static irqreturn_t bam_dmux_pc_irq(int irq, void *data)
 static irqreturn_t bam_dmux_pc_ack_irq(int irq, void *data)
 {
 	struct bam_dmux *dmux = data;
+	u64 s_start;
 
+	atomic64_inc(&dmux->pc_ack_irq_count);
+	s_start = READ_ONCE(dmux->pm_suspend_start_ns);
+	if (s_start && !READ_ONCE(dmux->pc_state)) {
+		WRITE_ONCE(dmux->pm_suspend_start_ns, 0);
+		atomic64_set(&dmux->pm_last_suspend_ms,
+			     div_u64(ktime_get_boottime_ns() - s_start, 1000000));
+		atomic64_inc(&dmux->pm_suspend_completions);
+	}
 	dev_dbg(dmux->dev, "pc ack\n");
 	complete_all(&dmux->pc_ack_completion);
 
@@ -709,60 +2196,520 @@ static irqreturn_t bam_dmux_pc_ack_irq(int irq, void *data)
 static int bam_dmux_runtime_suspend(struct device *dev)
 {
 	struct bam_dmux *dmux = dev_get_drvdata(dev);
+	unsigned long flags;
+	int i;
 
+	/* Guard 0b: Abort suspend if A2 PC is disabled */
+	if (dmux->a2_pc_disabled)
+		return -EBUSY;
+
+	/* Guard 1: Abort if deferred TX packets are queued */
+	if (atomic_long_read(&dmux->tx_deferred_skb))
+		return -EBUSY;
+
+	/* Guard 2: Abort if any TX packet is actively in-flight in DMA */
+	spin_lock_irqsave(&dmux->tx_lock, flags);
+	for (i = 0; i < BAM_DMUX_NUM_SKB; i++) {
+		if (dmux->tx_skbs[i].skb) {
+			spin_unlock_irqrestore(&dmux->tx_lock, flags);
+			return -EBUSY;
+		}
+	}
+	spin_unlock_irqrestore(&dmux->tx_lock, flags);
+
+	/* Guard 3: Abort if any RX completion callback is actively executing */
+	if (atomic_read(&dmux->rx_active_callbacks))
+		return -EBUSY;
+
+	mutex_lock(&dmux->state_lock);
+	atomic64_inc(&dmux->pm_suspend_attempts);
+	WRITE_ONCE(dmux->pm_suspend_start_ns, ktime_get_boottime_ns());
 	dev_dbg(dev, "runtime suspend\n");
+
 	bam_dmux_pc_vote(dmux, false);
+	/*
+	 * Android parity: mark the down vote as awaiting the modem's ack.
+	 * bam_dmux_pc_vote() reinit'd pc_ack_completion, so it is now armed for
+	 * that ack; bam_dmux_pc_ack_irq()/bam_dmux_pc_irq() complete it.  The
+	 * next bam_dmux_runtime_resume() consumes the flag and waits.
+	 */
+	WRITE_ONCE(dmux->pc_down_ack_pending, true);
+	mutex_unlock(&dmux->state_lock);
 
 	return 0;
+}
+
+static inline void bam_dmux_record_resume_time(struct bam_dmux *dmux, u64 t_start_ns)
+{
+	u64 elapsed = div_u64(ktime_get_boottime_ns() - t_start_ns, 1000000);
+
+	atomic64_set(&dmux->pm_last_resume_ms, elapsed);
+	atomic64_set(&dmux->pm_last_handshake_ms, elapsed);
 }
 
 static int __maybe_unused bam_dmux_runtime_resume(struct device *dev)
 {
 	struct bam_dmux *dmux = dev_get_drvdata(dev);
+	u64 t_start_ns = ktime_get_boottime_ns();
+	int ret;
 
+	WRITE_ONCE(dmux->pm_suspend_start_ns, 0);
 	dev_dbg(dev, "runtime resume\n");
+	atomic64_inc(&dmux->pm_resume_attempts);
 
-	/* Wait until previous power down was acked */
-	if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
-					 BAM_DMUX_REMOTE_TIMEOUT))
-		return -ETIMEDOUT;
+	/*
+	 * HMUF02-V5-only (modem HIMI_U01_MODEM_V1.0).  Do not vote the modem up
+	 * while a previous power-DOWN vote is still unacked: bam_dmux_runtime_
+	 * suspend() armed pc_ack_completion when it voted down, so this returns
+	 * immediately when the down-ack has already arrived (the common case)
+	 * and otherwise waits for it.  Android parity (bam_dmux.c ul_wakeup(),
+	 * the wait_for_ack block at :1909).
+	 *
+	 * Gated to the HMUF02-V5 board: this serialisation was developed and
+	 * validated only against HMUF02-V5's modem, and the A2 power-down/up
+	 * handshake it guards is a modem behaviour that has not been verified
+	 * on the other boards' firmware (UFI001B = HIMI_U01_MODEM_V2.0,
+	 * UZ801, ...).  On a modem that does not complete the down-ack the
+	 * wait would add a 2 s stall to every resume, so keep it off those
+	 * boards.  The counters are still bumped unconditionally so the
+	 * telemetry stays comparable across boards.
+	 */
+	if (READ_ONCE(dmux->pc_down_ack_pending)) {
+		atomic64_inc(&dmux->pc_down_ack_wait_count);
+		if (of_machine_is_compatible("hmuf02v5,250605v0s")) {
+			ret = wait_for_completion_timeout(&dmux->pc_ack_completion,
+							  msecs_to_jiffies(2000));
+			if (!ret) {
+				atomic64_inc(&dmux->pc_down_ack_timeout_count);
+				dev_warn(dev,
+					 "bam_dmux: modem down-ack timeout before resume\n");
+			}
+		}
+		WRITE_ONCE(dmux->pc_down_ack_pending, false);
+	}
 
-	/* Vote for power state */
+	reinit_completion(&dmux->pc_ack_completion);
+
+	mutex_lock(&dmux->state_lock);
 	bam_dmux_pc_vote(dmux, true);
+	mutex_unlock(&dmux->state_lock);
 
-	/* Wait for ack */
-	if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
-					 BAM_DMUX_REMOTE_TIMEOUT)) {
-		bam_dmux_pc_vote(dmux, false);
-		return -ETIMEDOUT;
+	/* Wait for vote ACK from modem before submitting any DMA */
+	ret = wait_for_completion_timeout(&dmux->pc_ack_completion,
+					  msecs_to_jiffies(2000));
+	if (!ret) {
+		atomic64_inc(&dmux->pc_timeout_count);
+		dev_warn(dev, "bam_dmux: modem pc-ack timeout during resume\n");
+		/*
+		 * The vote did not wake the modem.  pc_state only tracks pc_irq
+		 * EDGES, so it can be stale-high while the wire is low -- the
+		 * highest-rate timeout class (10 of 25 resumes = 40.0 %, against
+		 * 2.3 % when the wire is high).  Do not fall through to the
+		 * pc_state wait and then proceed as if the modem were awake:
+		 * pc_state is already true, so that wait is skipped and the
+		 * caller's send_cmd() would write to a collapsed modem.
+		 *
+		 * Reconcile against the wire instead, and hand the recovery to
+		 * the RX watchdog, which rebuilds from the true line level and
+		 * is the only path that can recover a modem that never asserts.
+		 * One timeout is still counted here, exactly as before, so the
+		 * pc_timeout_count rate stays comparable with the pre-fix
+		 * baseline (ws1_preregistration.md P-W2).
+		 */
+		if (!bam_dmux_pc_line_asserted(dmux)) {
+			WRITE_ONCE(dmux->pc_state, false);
+			schedule_delayed_work(&dmux->rx_watchdog_work,
+					      msecs_to_jiffies(10));
+			bam_dmux_record_resume_time(dmux, t_start_ns);
+			return 0;
+		}
 	}
 
-	/* Wait until we're up */
-	if (!wait_event_timeout(dmux->pc_wait, dmux->pc_state,
-				BAM_DMUX_REMOTE_TIMEOUT)) {
-		bam_dmux_pc_vote(dmux, false);
-		return -ETIMEDOUT;
+	/* Wait for pc_state to go high (set by pc_irq when bam_dmux_power_on completes) */
+	if (!READ_ONCE(dmux->pc_state)) {
+		ret = wait_event_timeout(dmux->pc_wait, READ_ONCE(dmux->pc_state),
+					 msecs_to_jiffies(1000));
+		if (!ret || !READ_ONCE(dmux->pc_state)) {
+			atomic64_inc(&dmux->pc_timeout_count);
+			dev_warn(dev,
+				 "bam_dmux: modem pc_state wait timeout during resume\n");
+		}
 	}
 
-	/* Ensure that we actually initialized successfully */
-	if (!dmux->rx) {
-		bam_dmux_pc_vote(dmux, false);
-		return -ENXIO;
-	}
-
-	/* Request TX channel if necessary */
-	if (dmux->tx)
+	/* Verify channels were initialized under state_lock */
+	mutex_lock(&dmux->state_lock);
+	if (!dmux->rx || !dmux->tx) {
+		dev_warn(dev, "bam_dmux: channels not initialized after resume\n");
+		mutex_unlock(&dmux->state_lock);
+		bam_dmux_record_resume_time(dmux, t_start_ns);
+		/*
+		 * The SSR teardown released the channels and the powerup work
+		 * has not rebuilt them (yet).  Do NOT return an error here: the
+		 * PM core latches dev->power.runtime_error on a failed resume
+		 * and then refuses every later resume until something calls
+		 * pm_runtime_set_active(), which would turn a transient
+		 * condition into a permanent one.
+		 *
+		 * Returning 0 is not enough either, because the caller then
+		 * proceeds to bam_dmux_send_cmd(), which fails with -EAGAIN on
+		 * pc_state == false and leaves the interface down -- with
+		 * nothing scheduled that could ever change that.  So arm the
+		 * two mechanisms that can rebuild the channels: the SSR powerup
+		 * work (which polls the modem's true power-control level) and
+		 * the RX watchdog (which rebuilds from a missing-channels state
+		 * and keeps itself armed).
+		 */
+		schedule_delayed_work(&dmux->ssr_powerup_work,
+				      msecs_to_jiffies(BAM_DMUX_SSR_POWERUP_RETRY_MS));
+		schedule_delayed_work(&dmux->rx_watchdog_work, msecs_to_jiffies(100));
 		return 0;
+	}
+	mutex_unlock(&dmux->state_lock);
 
-	dmux->tx = dma_request_chan(dev, "tx");
-	if (IS_ERR(dmux->tx)) {
-		dev_err(dev, "Failed to request TX DMA channel: %pe\n", dmux->tx);
-		dmux->tx = NULL;
-		bam_dmux_runtime_suspend(dev);
-		return -ENXIO;
+	bam_dmux_record_resume_time(dmux, t_start_ns);
+	return 0;
+}
+
+
+static ssize_t rx_telemetry_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct bam_dmux *dmux = dev_get_drvdata(dev);
+	unsigned long flags;
+	u64 now_ns = ktime_get_boottime_ns();
+	u64 last_cb_ago_ms = 0;
+	u64 pc_quiesce_ms = 0;
+	int free_cnt = 0, submtg_cnt = 0, sub_cnt = 0, comp_cnt = 0, hdl_cnt = 0, mapped_cnt = 0, i;
+
+	if (dmux->pc_quiesce_ns && !READ_ONCE(dmux->pc_state))
+		pc_quiesce_ms = div_u64(now_ns - dmux->pc_quiesce_ns, 1000000);
+
+	spin_lock_irqsave(&dmux->rx_lock, flags);
+	if (dmux->rx_last_callback_ns)
+		last_cb_ago_ms = div_u64(now_ns - dmux->rx_last_callback_ns, 1000000);
+
+	for (i = 0; i < BAM_DMUX_NUM_SKB; i++) {
+		if (dmux->rx_skbs[i].addr && dmux->rx_skbs[i].skb)
+			mapped_cnt++;
+		switch (dmux->rx_skbs[i].rx_state) {
+		case BAM_DMUX_RX_SLOT_FREE:
+			free_cnt++;
+			break;
+		case BAM_DMUX_RX_SLOT_SUBMITTING:
+			submtg_cnt++;
+			break;
+		case BAM_DMUX_RX_SLOT_SUBMITTED:
+			sub_cnt++;
+			break;
+		case BAM_DMUX_RX_SLOT_COMPLETING:
+			comp_cnt++;
+			break;
+		case BAM_DMUX_RX_SLOT_HANDLED:
+			hdl_cnt++;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&dmux->rx_lock, flags);
+
+	return scnprintf(buf, PAGE_SIZE,
+			 "rx_callbacks: %llu\n"
+			 "rx_last_callback_ms_ago: %llu\n"
+			 "rx_submitted: %llu\n"
+			 "rx_submit_failed: %llu\n"
+			 "rx_queued_buffers: %d\n"
+			 "rx_slots_mapped: %d\n"
+			 "rx_slots_free: %d\n"
+			 "rx_slots_submitting: %d\n"
+			 "rx_slots_submitted: %d\n"
+			 "rx_slots_completing: %d\n"
+			 "rx_slots_handled: %d\n"
+			 "rx_duplicate_submissions: %llu\n"
+			 "rx_negative_queue_count: %llu\n"
+			 "rx_active_submitters: %d\n"
+			 "rx_active_callbacks: %d\n"
+			 "rx_tearing_down: %u\n"
+			 "rx_rearm_count: %llu\n"
+			 "pc_state: %u\n"
+			 "pc_ack_state: %u\n"
+			 "pc_irq_count: %llu\n"
+			 "pc_resync_count: %llu\n"
+			 "pc_quiesce_ms: %llu\n"
+			 "pc_line_level: %d\n"
+			 "pc_vote_tx_count: %llu\n"
+			 "pc_unvote_tx_count: %llu\n"
+			 "pc_ack_irq_count: %llu\n"
+			 "pc_timeout_count: %llu\n"
+			 "pc_down_ack_wait_count: %llu\n"
+			 "pc_down_ack_timeout_count: %llu\n"
+			 "pm_suspend_attempts: %llu\n"
+			 "pm_suspend_completions: %llu\n"
+			 "pm_resume_attempts: %llu\n"
+			 "pm_last_suspend_ms: %llu\n"
+			 "pm_last_resume_ms: %llu\n"
+			 "pm_last_handshake_ms: %llu\n"
+			 "cmd_data: %llu\n"
+			 "cmd_open: %llu\n"
+			 "cmd_close: %llu\n"
+			 "cmd_status: %llu\n"
+			 "cmd_open_no_a2_pc: %llu\n"
+			 "cmd_unknown: %llu\n"
+			 "a2_pc_disabled: %u\n"
+			 "tx_sweep_guard_hits: %llu\n"
+			 "tx_defer_queued: %llu\n"
+			 "tx_defer_submitted: %llu\n"
+			 "tx_defer_preserved: %llu\n"
+			 "tx_defer_wiped: %llu\n"
+			 "tx_defer_wiped_live: %llu\n"
+			 "tx_submit_ok: %llu\n"
+			 "tx_complete: %llu\n"
+			 "runtime_status: %s\n"
+			 "pm_usage_count: %d\n",
+			 dmux->rx_callback_count,
+			 last_cb_ago_ms,
+			 dmux->rx_submit_count,
+			 dmux->rx_submit_failed,
+			 atomic_read(&dmux->rx_queued_buffers),
+			 mapped_cnt,
+			 free_cnt,
+			 submtg_cnt,
+			 sub_cnt,
+			 comp_cnt,
+			 hdl_cnt,
+			 (unsigned long long)atomic64_read(&dmux->rx_duplicate_submissions),
+			 (unsigned long long)atomic64_read(&dmux->rx_negative_queue_count),
+			 atomic_read(&dmux->rx_active_submitters),
+			 atomic_read(&dmux->rx_active_callbacks),
+			 dmux->rx_tearing_down,
+			 dmux->rx_rearm_count,
+			 READ_ONCE(dmux->pc_state),
+			 dmux->pc_ack_state,
+			 dmux->pc_irq_count,
+			 dmux->pc_resync_count,
+			 pc_quiesce_ms,
+			 bam_dmux_pc_line_asserted(dmux),
+			 (unsigned long long)atomic64_read(&dmux->pc_vote_tx_count),
+			 (unsigned long long)atomic64_read(&dmux->pc_unvote_tx_count),
+			 (unsigned long long)atomic64_read(&dmux->pc_ack_irq_count),
+			 (unsigned long long)atomic64_read(&dmux->pc_timeout_count),
+			 (unsigned long long)atomic64_read(&dmux->pc_down_ack_wait_count),
+			 (unsigned long long)atomic64_read(&dmux->pc_down_ack_timeout_count),
+			 (unsigned long long)atomic64_read(&dmux->pm_suspend_attempts),
+			 (unsigned long long)atomic64_read(&dmux->pm_suspend_completions),
+			 (unsigned long long)atomic64_read(&dmux->pm_resume_attempts),
+			 (unsigned long long)atomic64_read(&dmux->pm_last_suspend_ms),
+			 (unsigned long long)atomic64_read(&dmux->pm_last_resume_ms),
+			 (unsigned long long)atomic64_read(&dmux->pm_last_handshake_ms),
+			 dmux->cmd_data_count,
+			 dmux->cmd_open_count,
+			 dmux->cmd_close_count,
+			 dmux->cmd_status_count,
+			 dmux->cmd_open_no_a2_pc_count,
+			 dmux->cmd_unknown_count,
+			 dmux->a2_pc_disabled,
+			 (unsigned long long)atomic64_read(&dmux->tx_sweep_guard_hits),
+			 (unsigned long long)atomic64_read(&dmux->tx_defer_queued),
+			 (unsigned long long)atomic64_read(&dmux->tx_defer_submitted),
+			 (unsigned long long)atomic64_read(&dmux->tx_defer_preserved),
+			 (unsigned long long)atomic64_read(&dmux->tx_defer_wiped),
+			 (unsigned long long)atomic64_read(&dmux->tx_defer_wiped_live),
+			 (unsigned long long)atomic64_read(&dmux->tx_submit_ok),
+			 (unsigned long long)atomic64_read(&dmux->tx_complete),
+			 pm_runtime_status_suspended(dev) ? "suspended" :
+			 (pm_runtime_active(dev) ? "active" : "other"),
+			 atomic_read(&dev->power.usage_count));
+}
+static DEVICE_ATTR_RO(rx_telemetry);
+
+static void bam_dmux_ssr_teardown_work_func(struct work_struct *work)
+{
+	struct bam_dmux *dmux = container_of(work, struct bam_dmux, ssr_teardown_work);
+	u32 *states;
+
+	WRITE_ONCE(dmux->in_teardown, true);
+
+	/*
+	 * NON-BLOCKING cancels.  in_teardown is already set above, and both
+	 * target works test it as their first statement (tx_wakeup_work:736,
+	 * tx_retry_work:850) and re-test it under state_lock (tx_wakeup_work:764),
+	 * so neither will submit anything after this point -- the cancels add a
+	 * WAIT, not a guarantee.  A synchronous cancel here waits WITHOUT TIMEOUT
+	 * on a work item whose progress depends on pm_runtime_resume_and_get()
+	 * (tx_wakeup_work:739) and on state_lock (tx_wakeup_work:758), both of
+	 * which this very path is contending for, and state_lock is held across a
+	 * full bam_dmux_power_on() by the threaded pc_irq handler (:1903->:1909)
+	 * and across bam_dmux_power_off() (:1911, :1934) -- exactly what runs
+	 * during an SSR.  Mutual exclusion is provided by state_lock below, which
+	 * any in-flight tx_wakeup_work must also take.
+	 */
+	cancel_delayed_work(&dmux->tx_retry_work);
+	cancel_work(&dmux->tx_wakeup_work);
+
+	mutex_lock(&dmux->state_lock);
+	dev_info(dmux->dev, "bam_dmux: executing serialized asynchronous SSR teardown\n");
+	bam_dmux_ssr_teardown(dmux);
+	WRITE_ONCE(dmux->pc_state, false);
+	dmux->pc_ack_state = 0;
+	qcom_smem_state_update_bits(dmux->pc_ack, dmux->pc_ack_mask, 0);
+	pm_runtime_set_suspended(dmux->dev);
+
+	/*
+	 * Clear the stale remote PC bit so the SSR restart observes a fresh
+	 * rising edge. SMEM item 85 is the legacy SMSM shared-state block:
+	 * word 1 is SMSM_MODEM_STATE, bit 1 is SMSM_A2_POWER_CONTROL.
+	 * (See android_kernel_zte_msm8916 include/soc/qcom/smem.h + smsm.h.)
+	 * Item 403 is SMEM_POWER_ON_STATUS_INFO and must not be touched here.
+	 */
+	states = qcom_smem_get(QCOM_SMEM_HOST_ANY, 85, NULL);
+	if (!IS_ERR_OR_NULL(states))
+		states[1] &= ~BIT(1);
+
+	mutex_unlock(&dmux->state_lock);
+
+	/*
+	 * Resync the irqchip's last_value with the actual line level. This must
+	 * happen after dropping state_lock: the threaded pc_irq handler acquires
+	 * that mutex, and disable_irq() waits for that handler to complete.
+	 */
+	disable_irq(dmux->pc_irq);
+	enable_irq(dmux->pc_irq);
+}
+
+static void bam_dmux_ssr_powerup_work_func(struct work_struct *work)
+{
+	struct bam_dmux *dmux = container_of(to_delayed_work(work),
+					     struct bam_dmux, ssr_powerup_work);
+	bool pc_line = false;
+	int ret, i;
+
+	/* 1. Ensure any pending SSR teardown has finished */
+	flush_work(&dmux->ssr_teardown_work);
+	WRITE_ONCE(dmux->in_teardown, false);
+
+	/* 2. Initial settling delay for modem firmware bootloader */
+	msleep(200);
+
+	/* 3. Wait for modem to assert PC line (give modem up to 3000ms after powerup) */
+	for (i = 0; i < 150; i++) {
+		ret = irq_get_irqchip_state(dmux->pc_irq, IRQCHIP_STATE_LINE_LEVEL, &pc_line);
+		if (!ret && pc_line)
+			break;
+		msleep(20);
 	}
 
-	return 0;
+	dev_info(dmux->dev, "bam_dmux: SSR powerup: modem pc_state=%d (waited %d ms)\n",
+		 pc_line, 200 + i * 20);
+
+	if (!pc_line) {
+		/*
+		 * A full modem firmware reload after a fatal error does not fit
+		 * in the 3.2 s poll above, and a lost assert edge never arrives
+		 * at all.  Returning here -- which is what this used to do --
+		 * left dmux->rx == dmux->tx == NULL permanently: the modem was
+		 * never sent a CMD_OPEN, bam_dmux_netdev_open() failed with
+		 * -EAGAIN on pc_state == false, and wwan0 (and with it the
+		 * default route) stayed down until a reboot.
+		 *
+		 * Retry instead.  The poll reads the modem's true SMEM state
+		 * word through irq_get_irqchip_state(), so this recovers from a
+		 * slow boot and from a lost edge alike -- it does not depend on
+		 * ever receiving another interrupt.
+		 */
+		if (dmux->ssr_powerup_retries++ < BAM_DMUX_SSR_POWERUP_MAX_RETRIES) {
+			dev_warn(dmux->dev,
+				 "bam_dmux: SSR powerup: modem pc line not asserted, retry %u/%u in %d ms\n",
+				 dmux->ssr_powerup_retries,
+				 BAM_DMUX_SSR_POWERUP_MAX_RETRIES,
+				 BAM_DMUX_SSR_POWERUP_RETRY_MS);
+			schedule_delayed_work(&dmux->ssr_powerup_work,
+					      msecs_to_jiffies(BAM_DMUX_SSR_POWERUP_RETRY_MS));
+			return;
+		}
+
+		dev_err(dmux->dev,
+			"bam_dmux: SSR powerup: modem pc line not asserted after %u retries, giving up\n",
+			dmux->ssr_powerup_retries);
+		/*
+		 * Leave the RX watchdog armed as the unbounded safety net: it
+		 * rebuilds the channels from a missing-channels state whenever
+		 * the modem's power-control line is asserted, and keeps itself
+		 * armed, so a modem that comes up even later still recovers.
+		 */
+		schedule_delayed_work(&dmux->rx_watchdog_work, msecs_to_jiffies(100));
+		return;
+	}
+
+	dmux->ssr_powerup_retries = 0;
+
+	/* 3. Reinitialize BAM channels and rings under state_lock if not already up */
+	mutex_lock(&dmux->state_lock);
+	if (READ_ONCE(dmux->in_teardown)) {
+		dev_warn(dmux->dev, "bam_dmux: SSR powerup: interrupted by new teardown\n");
+		mutex_unlock(&dmux->state_lock);
+		return;
+	}
+	if (!dmux->rx) {
+		WRITE_ONCE(dmux->pc_state, true);
+		if (bam_dmux_power_on(dmux)) {
+			bam_dmux_pc_ack(dmux);
+			pm_runtime_set_active(dmux->dev);
+			dev_info(dmux->dev, "bam_dmux: SSR powerup: successfully reinitialized BAM channels and rings\n");
+		} else {
+			dev_err(dmux->dev, "bam_dmux: SSR powerup: power_on failed\n");
+			WRITE_ONCE(dmux->pc_state, false);
+			bam_dmux_ssr_teardown(dmux);
+		}
+	} else {
+		dev_info(dmux->dev, "bam_dmux: SSR powerup: channels already active\n");
+	}
+	mutex_unlock(&dmux->state_lock);
+}
+
+static int bam_dmux_ssr_notifier_cb(struct notifier_block *this,
+				    unsigned long code, void *data)
+{
+	struct bam_dmux *dmux = container_of(this, struct bam_dmux, ssr_nb);
+
+	switch (code) {
+	case QCOM_SSR_BEFORE_SHUTDOWN:
+		dev_info(dmux->dev, "bam_dmux: SSR before shutdown: scheduling teardown work\n");
+		WRITE_ONCE(dmux->in_teardown, true);
+		WRITE_ONCE(dmux->pc_state, false);
+		/* Every SSR gets a fresh powerup budget. */
+		dmux->ssr_powerup_retries = 0;
+		schedule_work(&dmux->ssr_teardown_work);
+
+		/*
+		 * patch 821: run the teardown to COMPLETION here, before
+		 * rproc_stop() continues.
+		 *
+		 * rproc_stop() calls rproc_stop_subdevices() (which fires this
+		 * notifier) and then, tens of ms later, rproc->ops->stop() ->
+		 * q6v5_stop(), which powers the modem down (q6v5-trace 01..09:
+		 * disable_qchannel, reset_assert, clk_disable,
+		 * regulator_disable).  bam_dmux_power_off() terminates and
+		 * RELEASES the BAM-DMUX DMA channels, and the BAM sits in the
+		 * modem's power domain.  Left asynchronous -- as it was before
+		 * this patch -- the work races that power-down.  Measured
+		 * 2026-09-21: when the work reaches state_lock after the
+		 * power-down the AP stops printing and silently resets, with no
+		 * coredump (rproc_stop() never returns).  The identical freeze
+		 * is reproducible on demand with
+		 *   echo stop > /sys/class/remoteproc/remoteproc0/state
+		 *
+		 * Flushing makes the ordering deterministic: the DMA channels are
+		 * released while the BAM is still powered.
+		 */
+		flush_work(&dmux->ssr_teardown_work);
+		break;
+	case QCOM_SSR_AFTER_POWERUP:
+		dev_info(dmux->dev, "bam_dmux: SSR after powerup: scheduling powerup work\n");
+		schedule_delayed_work(&dmux->ssr_powerup_work, 0);
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_OK;
 }
 
 static int bam_dmux_probe(struct platform_device *pdev)
@@ -803,20 +2750,59 @@ static int bam_dmux_probe(struct platform_device *pdev)
 	init_completion(&dmux->pc_ack_completion);
 	complete_all(&dmux->pc_ack_completion);
 
+	mutex_init(&dmux->state_lock);
+	atomic64_set(&dmux->rx_duplicate_submissions, 0);
+	atomic64_set(&dmux->rx_negative_queue_count, 0);
+	atomic64_set(&dmux->pc_vote_tx_count, 0);
+	atomic64_set(&dmux->pc_unvote_tx_count, 0);
+	atomic64_set(&dmux->pc_ack_irq_count, 0);
+	atomic64_set(&dmux->pc_timeout_count, 0);
+	atomic64_set(&dmux->pc_down_ack_wait_count, 0);
+	atomic64_set(&dmux->pc_down_ack_timeout_count, 0);
+	atomic64_set(&dmux->pm_suspend_attempts, 0);
+	atomic64_set(&dmux->pm_suspend_completions, 0);
+	atomic64_set(&dmux->pm_resume_attempts, 0);
+	atomic64_set(&dmux->pm_last_suspend_ms, 0);
+	atomic64_set(&dmux->pm_last_resume_ms, 0);
+	atomic64_set(&dmux->pm_last_handshake_ms, 0);
+	dmux->pm_suspend_start_ns = 0;
+
+	init_waitqueue_head(&dmux->rx_callback_wait);
+	atomic_set(&dmux->rx_active_callbacks, 0);
+	init_waitqueue_head(&dmux->rx_submit_wait);
+	atomic_set(&dmux->rx_active_submitters, 0);
+	dmux->rx_tearing_down = false;
+	dmux->in_teardown = false;
+	dmux->chan_gen = 0;
+
 	spin_lock_init(&dmux->tx_lock);
+	spin_lock_init(&dmux->rx_lock);
 	INIT_WORK(&dmux->tx_wakeup_work, bam_dmux_tx_wakeup_work);
+	INIT_DELAYED_WORK(&dmux->tx_retry_work, bam_dmux_tx_retry_work);
 	INIT_WORK(&dmux->register_netdev_work, bam_dmux_register_netdev_work);
+	INIT_WORK(&dmux->ssr_teardown_work, bam_dmux_ssr_teardown_work_func);
+	INIT_DELAYED_WORK(&dmux->ssr_powerup_work, bam_dmux_ssr_powerup_work_func);
+	INIT_DELAYED_WORK(&dmux->rx_rearm_work, bam_dmux_rx_rearm_work_func);
+	INIT_DELAYED_WORK(&dmux->rx_watchdog_work, bam_dmux_rx_watchdog_func);
+	atomic_set(&dmux->rx_queued_buffers, 0);
 
 	for (i = 0; i < BAM_DMUX_NUM_SKB; i++) {
 		dmux->rx_skbs[i].dmux = dmux;
 		dmux->tx_skbs[i].dmux = dmux;
 	}
 
+	dmux->ssr_nb.notifier_call = bam_dmux_ssr_notifier_cb;
+	dmux->ssr_notifier = qcom_register_ssr_notifier("mpss", &dmux->ssr_nb);
+	if (IS_ERR(dmux->ssr_notifier)) {
+		dev_warn(dev, "Failed to register SSR notifier: %pe\n", dmux->ssr_notifier);
+		dmux->ssr_notifier = NULL;
+	}
+
 	/* Runtime PM manages our own power vote.
 	 * Note that the RX path may be active even if we are runtime suspended,
 	 * since it is controlled by the remote side.
 	 */
-	pm_runtime_set_autosuspend_delay(dev, BAM_DMUX_AUTOSUSPEND_DELAY);
+	pm_runtime_set_autosuspend_delay(dev, 1000);
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_enable(dev);
 
@@ -836,16 +2822,55 @@ static int bam_dmux_probe(struct platform_device *pdev)
 		goto err_disable_pm;
 
 	/* Check if remote finished initialization before us */
-	if (dmux->pc_state) {
-		if (bam_dmux_power_on(dmux))
+	mutex_lock(&dmux->state_lock);
+	if (READ_ONCE(dmux->pc_state)) {
+		if (bam_dmux_power_on(dmux)) {
 			bam_dmux_pc_ack(dmux);
-		else
-			bam_dmux_power_off(dmux);
+			pm_runtime_set_active(dev);
+		} else {
+			WRITE_ONCE(dmux->pc_state, false);
+			bam_dmux_ssr_teardown(dmux);
+		}
+	}
+	mutex_unlock(&dmux->state_lock);
+
+	ret = device_create_file(dev, &dev_attr_rx_telemetry);
+	if (ret)
+		dev_warn(dev, "Failed to create rx_telemetry sysfs: %d\n", ret);
+
+	/*
+	 * Arm the board-gated A2 pin (see bam_dmux_apply_a2_pin()).  On a board
+	 * whose DT sets "qcom,a2-pin" this is equivalent to the userspace
+	 * `echo on > power/control`: the device is forced active and the A2
+	 * down vote in bam_dmux_runtime_suspend() can never run.
+	 *
+	 * Do NOT apply it here: the device is not runtime-ACTIVE yet (nothing
+	 * has resumed it), so pm_runtime_forbid() would force a resume whose up
+	 * vote the not-yet-booted modem cannot ack, logging a spurious 2 s
+	 * "pc-ack timeout during resume".  Defer to bam_dmux_netdev_open(),
+	 * which resumes the device first and then applies the pin -- a no-op
+	 * resume at that point.
+	 */
+	dmux->a2_pin_capable = device_property_read_bool(dev, "qcom,a2-pin");
+	if (dmux->a2_pin_capable) {
+		mutex_lock(&bam_dmux_pin_lock);
+		bam_dmux_pin_dmux = dmux;
+		WRITE_ONCE(dmux->a2_pin_pending, true);
+		mutex_unlock(&bam_dmux_pin_lock);
 	}
 
 	return 0;
 
 err_disable_pm:
+	WRITE_ONCE(dmux->in_teardown, true);
+	cancel_delayed_work_sync(&dmux->tx_retry_work);
+	cancel_work_sync(&dmux->tx_wakeup_work);
+	cancel_delayed_work_sync(&dmux->ssr_powerup_work);
+	if (dmux->ssr_notifier) {
+		qcom_unregister_ssr_notifier(dmux->ssr_notifier, &dmux->ssr_nb);
+		dmux->ssr_notifier = NULL;
+	}
+	cancel_work_sync(&dmux->ssr_teardown_work);
 	pm_runtime_disable(dev);
 	pm_runtime_dont_use_autosuspend(dev);
 	return ret;
@@ -858,6 +2883,20 @@ static void bam_dmux_remove(struct platform_device *pdev)
 	LIST_HEAD(list);
 	int i;
 
+	WRITE_ONCE(dmux->in_teardown, true);
+
+	cancel_delayed_work_sync(&dmux->ssr_powerup_work);
+	if (dmux->ssr_notifier) {
+		qcom_unregister_ssr_notifier(dmux->ssr_notifier, &dmux->ssr_nb);
+		dmux->ssr_notifier = NULL;
+	}
+	cancel_work_sync(&dmux->ssr_teardown_work);
+	cancel_delayed_work_sync(&dmux->ssr_powerup_work);
+
+	device_remove_file(dev, &dev_attr_rx_telemetry);
+	cancel_delayed_work_sync(&dmux->rx_rearm_work);
+	cancel_delayed_work_sync(&dmux->rx_watchdog_work);
+
 	/* Unregister network interfaces */
 	cancel_work_sync(&dmux->register_netdev_work);
 	rtnl_lock();
@@ -866,13 +2905,23 @@ static void bam_dmux_remove(struct platform_device *pdev)
 			unregister_netdevice_queue(dmux->netdevs[i], &list);
 	unregister_netdevice_many(&list);
 	rtnl_unlock();
+
+	cancel_delayed_work_sync(&dmux->tx_retry_work);
 	cancel_work_sync(&dmux->tx_wakeup_work);
+
+	/* Release the A2 pin (pm_runtime_allow() balances the forbid's count) */
+	mutex_lock(&bam_dmux_pin_lock);
+	if (bam_dmux_pin_dmux == dmux)
+		bam_dmux_pin_dmux = NULL;
+	mutex_unlock(&bam_dmux_pin_lock);
+	pm_runtime_allow(dev);
 
 	/* Drop our own power vote */
 	pm_runtime_disable(dev);
 	pm_runtime_dont_use_autosuspend(dev);
 	bam_dmux_runtime_suspend(dev);
 	pm_runtime_set_suspended(dev);
+	WRITE_ONCE(dmux->pm_suspend_start_ns, 0);
 
 	/* Try to wait for remote side to drop power vote */
 	if (!wait_event_timeout(dmux->pc_wait, !dmux->rx, BAM_DMUX_REMOTE_TIMEOUT))
@@ -880,9 +2929,29 @@ static void bam_dmux_remove(struct platform_device *pdev)
 
 	/* Make sure everything is cleaned up before we return */
 	disable_irq(dmux->pc_irq);
-	bam_dmux_power_off(dmux);
-	bam_dmux_free_skbs(dmux->tx_skbs, DMA_TO_DEVICE);
+	mutex_lock(&dmux->state_lock);
+	bam_dmux_ssr_teardown(dmux);
+	/*
+	 * bam_dmux_ssr_teardown() deferred the DMA channel release (see
+	 * bam_dmux_power_off()).  Release them here only while the modem is
+	 * awake: bam_free_chan() writes BAM registers and the BAM is unpowered
+	 * while the modem is collapsed.  On a collapsed modem the channels are
+	 * intentionally left allocated -- the module is going away and a
+	 * register access here would wedge the AP instead of cleaning up.
+	 */
+	if (bam_dmux_pc_line_asserted(dmux)) {
+		if (dmux->rx_deferred) {
+			dma_release_channel(dmux->rx_deferred);
+			dmux->rx_deferred = NULL;
+		}
+		if (dmux->tx_deferred) {
+			dma_release_channel(dmux->tx_deferred);
+			dmux->tx_deferred = NULL;
+		}
+	}
+	mutex_unlock(&dmux->state_lock);
 }
+
 
 static const struct dev_pm_ops bam_dmux_pm_ops = {
 	SET_RUNTIME_PM_OPS(bam_dmux_runtime_suspend, bam_dmux_runtime_resume, NULL)
@@ -903,6 +2972,40 @@ static struct platform_driver bam_dmux_driver = {
 		.of_match_table = bam_dmux_of_match,
 	},
 };
+
+static int bam_dmux_a2_pin_set(const char *val, const struct kernel_param *kp)
+{
+	bool enable;
+	int ret = kstrtobool(val, &enable);
+
+	if (ret)
+		return ret;
+
+	mutex_lock(&bam_dmux_pin_lock);
+	a2_pin = enable;
+	bam_dmux_apply_a2_pin(bam_dmux_pin_dmux);
+	mutex_unlock(&bam_dmux_pin_lock);
+
+	return 0;
+}
+
+static int bam_dmux_a2_pin_get(char *buf, const struct kernel_param *kp)
+{
+	return sprintf(buf, "%d\n", a2_pin ? 1 : 0);
+}
+
+static const struct kernel_param_ops bam_dmux_a2_pin_ops = {
+	.set = bam_dmux_a2_pin_set,
+	.get = bam_dmux_a2_pin_get,
+};
+module_param_cb(a2_pin, &bam_dmux_a2_pin_ops, &a2_pin, 0644);
+MODULE_PARM_DESC(a2_pin,
+	"Hold the modem A2 powered on boards whose DT sets qcom,a2-pin (default 1)");
+
+module_param(netdev_mask, uint, 0444);
+MODULE_PARM_DESC(netdev_mask,
+	"Bitmask of BAM-DMUX channels exposed as wwan netdevs (default 0x1 = channel 0 only)");
+
 module_platform_driver(bam_dmux_driver);
 
 MODULE_LICENSE("GPL v2");

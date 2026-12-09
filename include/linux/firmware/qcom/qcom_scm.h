@@ -61,6 +61,9 @@ enum qcom_scm_ice_cipher {
 
 bool qcom_scm_is_available(void);
 
+int qcom_scm_set_edload_mode(void);
+void qcom_scm_halt_pmic_arbiter(void);
+
 int qcom_scm_set_cold_boot_addr(void *entry);
 int qcom_scm_set_warm_boot_addr(void *entry);
 void qcom_scm_cpu_power_down(u32 flags);

@@ -296,13 +296,45 @@ static int tcf_mirred_to_dev(struct sk_buff *skb, struct tcf_mirred *m,
 	expects_nh = want_ingress || !m_mac_header_xmit;
 	at_nh = skb->data == skb_network_header(skb);
 	if (at_nh != expects_nh) {
-		mac_len = at_ingress ? skb->mac_len :
-			  skb_network_offset(skb);
+		/*
+		 * An skb with no MAC header in front of the network header
+		 * (raw-IP wwan, tunnels, PPP) has no L2 header to add or
+		 * remove. skb->mac_len is then whatever skb_reset_mac_len()
+		 * computed from the never-set mac_header sentinel, which wraps
+		 * to a bogus small length; pushing or pulling that many bytes
+		 * walks off the buffer. Decide from the skb layout, not only
+		 * from the device kind, so a re-injected skb whose ->dev has
+		 * since changed is covered too.
+		 */
+		if (!skb_mac_header_was_set(skb) ||
+		    (at_ingress && !dev_is_mac_header_xmit(skb->dev))) {
+			mac_len = 0;
+		} else {
+			mac_len = at_ingress ? skb->mac_len :
+				  skb_network_offset(skb);
+		}
 		if (expects_nh) {
 			/* target device/action expect data at nh */
+			if (unlikely((unsigned int)mac_len > skb_to_send->len)) {
+				net_warn_ratelimited("%s: mac_len %d exceeds skb len %u, dropping\n",
+						     skb->dev->name, mac_len,
+						     skb_to_send->len);
+				if (skb_to_send != skb)
+					kfree_skb(skb_to_send);
+				goto err_cant_do;
+			}
 			skb_pull_rcsum(skb_to_send, mac_len);
 		} else {
 			/* target device/action expect data at mac */
+			if (unlikely((unsigned int)mac_len >
+				     skb_headroom(skb_to_send))) {
+				net_warn_ratelimited("%s: mac_len %d exceeds headroom %u, dropping\n",
+						     skb->dev->name, mac_len,
+						     skb_headroom(skb_to_send));
+				if (skb_to_send != skb)
+					kfree_skb(skb_to_send);
+				goto err_cant_do;
+			}
 			skb_push_rcsum(skb_to_send, mac_len);
 		}
 	}

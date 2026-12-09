@@ -286,6 +286,9 @@ static void wcn36xx_update_survey(struct wcn36xx *wcn, int rssi, int snr,
 		idx = wcn->hw->wiphy->bands[NL80211_BAND_2GHZ]->n_channels;
 
 	sband = wcn->hw->wiphy->bands[band];
+	if (!sband)
+		return;
+
 	channel = sband->channels;
 
 	for (i = 0; i < sband->n_channels; i++, channel++) {
@@ -355,9 +358,11 @@ int wcn36xx_rx_skb(struct wcn36xx *wcn, struct sk_buff *skb)
 	status.antenna = 1;
 	status.flag = 0;
 	status.rx_flags = 0;
-	status.flag |= RX_FLAG_IV_STRIPPED |
-		       RX_FLAG_MMIC_STRIPPED |
-		       RX_FLAG_DECRYPTED;
+	if (!bd->dpu_ne && !ieee80211_is_mgmt(hdr->frame_control) &&
+	    ieee80211_has_protected(hdr->frame_control))
+		status.flag |= RX_FLAG_IV_STRIPPED |
+			       RX_FLAG_MMIC_STRIPPED |
+			       RX_FLAG_DECRYPTED;
 
 	wcn36xx_dbg(WCN36XX_DBG_RX, "status.flags=%x\n", status.flag);
 
@@ -368,6 +373,7 @@ int wcn36xx_rx_skb(struct wcn36xx *wcn, struct sk_buff *skb)
 		u8 hwch = (bd->reserved0 << 4) + bd->rx_ch;
 
 		/* FIXME: For some reason WCN3620 sometimes sends packets that
+		    wcn->hw->wiphy->bands[NL80211_BAND_5GHZ] &&
 		 * look like 5 GHz even though it is 2.4 GHz only...
 		 */
 		if (bd->rf_band != 1 && hwch <= sizeof(ab_rx_ch_map) && hwch >= 1 &&
@@ -495,6 +501,7 @@ static void wcn36xx_tx_start_ampdu(struct wcn36xx *wcn,
 	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
 	struct ieee80211_sta *sta;
 	u8 *qc, tid;
+	int ret;
 
 	if (!conf_is_ht(&wcn->hw->conf))
 		return;
@@ -517,7 +524,23 @@ static void wcn36xx_tx_start_ampdu(struct wcn36xx *wcn,
 	if (sta_priv->non_agg_frame_ct++ >= WCN36XX_AMPDU_START_THRESH) {
 		sta_priv->ampdu_state[tid] = WCN36XX_AMPDU_START;
 		sta_priv->non_agg_frame_ct = 0;
-		ieee80211_start_tx_ba_session(sta, tid, 0);
+		ret = ieee80211_start_tx_ba_session(sta, tid, 0);
+		if (ret) {
+			/*
+			 * -EBUSY means mac80211 has exhausted its own retry
+			 * budget for this TID, so keep the latch and stop
+			 * re-driving the request every 20 frames.  Any other
+			 * error is worth retrying: the first data frames can
+			 * flow before the station is authorized, and without
+			 * this the TID would stay latched in START forever
+			 * because only ampdu_action() ever clears it.
+			 */
+			if (ret != -EBUSY)
+				sta_priv->ampdu_state[tid] = WCN36XX_AMPDU_NONE;
+			wcn36xx_dbg(WCN36XX_DBG_MAC,
+				    "start_tx_ba_session tid %d refused %d\n",
+				    tid, ret);
+		}
 	}
 out_unlock:
 	spin_unlock(&sta_priv->ampdu_lock);
@@ -577,6 +600,15 @@ static void wcn36xx_set_tx_data(struct wcn36xx_tx_bd *bd,
 	    (sta_priv && !sta_priv->is_data_encrypted)) {
 		bd->dpu_ne = 1;
 	}
+
+	/*
+	 * The frame was already encrypted by mac80211 with a software key
+	 * (e.g. the AP group key handled above); tell the DPU not to
+	 * encrypt it a second time.
+	 */
+	if (!info->control.hw_key &&
+	    ieee80211_has_protected(hdr->frame_control))
+		bd->dpu_ne = 1;
 
 	if (ieee80211_is_any_nullfunc(hdr->frame_control)) {
 		/* Don't use a regular queue for null packet (no ampdu) */

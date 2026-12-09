@@ -568,6 +568,55 @@ static void qcom_scm_set_download_mode(u32 dload_mode)
 		dev_err(__scm->dev, "failed to set download mode: %d\n", ret);
 }
 
+/*
+ * qcom_scm_set_edload_mode - Set TCSR_BOOT_MISC_DETECT for Emergency Download.
+ *
+ * Writes SCM_EDLOAD_MODE (0x01) directly to bit[0] of the TCSR boot-misc
+ * register (0x193D100), matching lk2nd's scm_dload_mode(EMERGENCY_DLOAD).
+ *
+ * The QCOM_DLOAD_FULLDUMP path must NOT be used for EDL: Linux encodes it
+ * into bits[5:4] (value 0x10), whereas MSM8916 PBL checks bit[0] (value 0x01).
+ */
+int qcom_scm_set_edload_mode(void)
+{
+	if (!__scm || !__scm->dload_mode_addr)
+		return -ENODEV;
+
+	/* Raw write: SCM_EDLOAD_MODE = 0x01 to TCSR_BOOT_MISC_DETECT */
+	return qcom_scm_io_writel(__scm->dload_mode_addr, 0x01);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_set_edload_mode);
+
+/*
+ * qcom_scm_halt_pmic_arbiter - Disable the SPMI PMIC arbiter before PS_HOLD.
+ *
+ * Equivalent to lk2nd's scm_halt_pmic_arbiter():
+ *   scm_call2_atomic(SCM_SVC_PWR=0x9, SCM_IO_DISABLE_PMIC_ARBITER=0x1, ...)
+ * Retries with CMD=0x2 (SCM_IO_DISABLE_PMIC_ARBITER1) if CMD=0x1 fails.
+ */
+void qcom_scm_halt_pmic_arbiter(void)
+{
+	struct qcom_scm_desc desc = {
+		.svc   = 0x09,	/* SCM_SVC_PWR */
+		.cmd   = 0x01,	/* SCM_IO_DISABLE_PMIC_ARBITER */
+		.owner = ARM_SMCCC_OWNER_SIP,
+	};
+	int ret;
+
+	if (!__scm)
+		return;
+
+	ret = qcom_scm_call_atomic(__scm->dev, &desc, NULL);
+	if (ret) {
+		desc.cmd = 0x02;	/* SCM_IO_DISABLE_PMIC_ARBITER1 */
+		ret = qcom_scm_call_atomic(__scm->dev, &desc, NULL);
+		if (ret)
+			dev_err_ratelimited(__scm->dev,
+				"halt_pmic_arbiter failed: %d\n", ret);
+	}
+}
+EXPORT_SYMBOL_GPL(qcom_scm_halt_pmic_arbiter);
+
 /**
  * qcom_scm_pas_init_image() - Initialize peripheral authentication service
  *			       state machine for a given peripheral, using the

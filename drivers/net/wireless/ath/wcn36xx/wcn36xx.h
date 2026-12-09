@@ -33,6 +33,8 @@
 #define WLAN_NV_FILE               "wlan/prima/WCNSS_qcom_wlan_nv.bin"
 #define WCN36XX_AGGR_BUFFER_SIZE 64
 
+struct thermal_cooling_device;
+
 extern unsigned int wcn36xx_dbg_mask;
 
 enum wcn36xx_debug_mask {
@@ -265,6 +267,7 @@ struct wcn36xx {
 	struct ieee80211_vif	*sw_scan_vif;
 	struct mutex		scan_lock;
 	bool			scan_aborted;
+	struct delayed_work	scan_timeout;
 
 	/* DXE channels */
 	struct wcn36xx_dxe_ch	dxe_tx_l_ch;	/* TX low */
@@ -275,6 +278,10 @@ struct wcn36xx {
 	/* For synchronization of DXE resources from BH, IRQ and WQ contexts */
 	spinlock_t	dxe_lock;
 	bool                    queues_stopped;
+
+	/* Set in remove; a HAL timeout then means the firmware is gone. */
+	bool			removing;
+	bool			fw_dead;
 
 	/* Memory pools */
 	struct wcn36xx_dxe_mem_pool mgmt_mem_pool;
@@ -299,6 +306,11 @@ struct wcn36xx {
 
 	spinlock_t survey_lock;		/* protects chan_survey */
 	struct wcn36xx_chan_survey	*chan_survey;
+
+	/* Thermal mitigation (WCN36XX_HAL_SET_THERMAL_MITIGATION_REQ) */
+	struct thermal_cooling_device	*thermal_cdev;
+	struct work_struct	thermal_work;
+	unsigned long		thermal_level;
 };
 
 static inline bool wcn36xx_is_fw_version(struct wcn36xx *wcn,

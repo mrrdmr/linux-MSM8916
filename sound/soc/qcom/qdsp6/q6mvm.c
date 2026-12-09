@@ -46,16 +46,6 @@ struct vss_imvm_cmd_attach_vocproc_cmd {
 #define VSS_IMVM_CMD_START_VOICE			0x00011190
 #define VSS_IMVM_CMD_STOP_VOICE				0x00011192
 
-static inline const char *q6mvm_session_name(enum q6voice_path_type path)
-{
-	switch (path) {
-	case Q6VOICE_PATH_VOICE:
-		return "default modem voice";
-	default:
-		return NULL;
-	}
-}
-
 static int q6mvm_set_dual_control(struct q6voice_session *mvm)
 {
 	struct vss_imvm_cmd_set_policy_dual_control_cmd cmd;
@@ -68,19 +58,18 @@ static int q6mvm_set_dual_control(struct q6voice_session *mvm)
 	return q6voice_common_send(mvm, &cmd.hdr);
 }
 
-struct q6voice_session *q6mvm_session_create(enum q6voice_path_type path)
+struct q6voice_session *q6mvm_session_create(enum q6voice_path_type path,
+					     const char *session_name)
 {
 	struct vss_imvm_cmd_create_control_session_cmd cmd;
 	struct q6voice_session *mvm;
-	const char *session_name;
 	int ret;
 
 	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = VSS_IMVM_CMD_CREATE_PASSIVE_CONTROL_SESSION;
 
-	session_name = q6mvm_session_name(path);
-	if (session_name)
-		strscpy(cmd.name, session_name, sizeof(cmd.name));
+	memset(cmd.name, 0, sizeof(cmd.name));
+	strscpy(cmd.name, session_name, sizeof(cmd.name));
 
 	mvm = q6voice_session_create(Q6VOICE_SERVICE_MVM, path, &cmd.hdr);
 	if (IS_ERR(mvm))

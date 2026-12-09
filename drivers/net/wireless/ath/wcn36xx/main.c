@@ -22,6 +22,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/rpmsg.h>
+#include <linux/thermal.h>
 #include <linux/soc/qcom/smem_state.h>
 #include <linux/soc/qcom/wcnss_ctrl.h>
 #include <net/ipv6.h>
@@ -284,6 +285,8 @@ static void wcn36xx_stop(struct ieee80211_hw *hw, bool suspend)
 
 	wcn36xx_dbg(WCN36XX_DBG_MAC, "mac stop\n");
 
+	cancel_delayed_work_sync(&wcn->scan_timeout);
+
 	mutex_lock(&wcn->scan_lock);
 	if (wcn->scan_req) {
 		struct cfg80211_scan_info scan_info = {
@@ -445,10 +448,13 @@ static void wcn36xx_configure_filter(struct ieee80211_hw *hw,
 		vif = wcn36xx_priv_to_vif(tmp);
 
 		/* FW handles MC filtering only when connected as STA */
-		if (*total & FIF_ALLMULTI)
-			wcn36xx_smd_set_mc_list(wcn, vif, NULL);
-		else if (NL80211_IFTYPE_STATION == vif->type && tmp->sta_assoc)
-			wcn36xx_smd_set_mc_list(wcn, vif, fp);
+		if (NL80211_IFTYPE_STATION == vif->type && tmp->sta_assoc &&
+		    tmp->bss_index != WCN36XX_HAL_BSS_INVALID_IDX) {
+			if (*total & FIF_ALLMULTI)
+				wcn36xx_smd_set_mc_list(wcn, vif, NULL);
+			else
+				wcn36xx_smd_set_mc_list(wcn, vif, fp);
+		}
 	}
 
 	mutex_unlock(&wcn->conf_mutex);
@@ -515,6 +521,21 @@ static int wcn36xx_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			 key_conf->key,
 			 key_conf->keylen);
 
+	/*
+	 * AP-mode group key (GTK).
+	 *
+	 * The firmware installs the BSS group key via SET_BSSKEY but in AP
+	 * mode it does not encrypt or transmit group-addressed frames with
+	 * it, so broadcast/multicast (ARP, DHCP, mDNS) is silently lost.
+	 * That breaks all traffic between two clients of the same AP.
+	 * Returning 1 asks mac80211 to keep the GTK in software; the DPU
+	 * is then told not to re-encrypt already protected frames in
+	 * txrx.c (dpu_ne).
+	 */
+	if (vif->type == NL80211_IFTYPE_AP &&
+	    !(key_conf->flags & IEEE80211_KEY_FLAG_PAIRWISE))
+		return 1;
+
 	mutex_lock(&wcn->conf_mutex);
 
 	switch (key_conf->cipher) {
@@ -530,6 +551,13 @@ static int wcn36xx_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	case WLAN_CIPHER_SUITE_TKIP:
 		vif_priv->encrypt_type = WCN36XX_HAL_ED_TKIP;
 		break;
+	case WLAN_CIPHER_SUITE_AES_CMAC:
+	case WLAN_CIPHER_SUITE_BIP_CMAC_256:
+	case WLAN_CIPHER_SUITE_BIP_GMAC_128:
+	case WLAN_CIPHER_SUITE_BIP_GMAC_256:
+		/* Handled in software by mac80211 */
+		ret = -EOPNOTSUPP;
+		goto out;
 	default:
 		wcn36xx_err("Unsupported key type 0x%x\n",
 			      key_conf->cipher);
@@ -539,6 +567,8 @@ static int wcn36xx_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 
 	switch (cmd) {
 	case SET_KEY:
+		if (key_conf->cipher == WLAN_CIPHER_SUITE_CCMP)
+			key_conf->flags |= IEEE80211_KEY_FLAG_SW_MGMT_TX;
 		if (WCN36XX_HAL_ED_TKIP == vif_priv->encrypt_type) {
 			/*
 			 * Supplicant is sending key in the wrong order:
@@ -626,11 +656,41 @@ out:
 	return ret;
 }
 
+/*
+ * The firmware is not obliged to answer a scan request.  When it stays silent
+ * wcn->scan_req is never cleared and every later scan is rejected with -EBUSY,
+ * which leaves the station unable to associate until the module is reloaded.
+ * Bound the wait and complete the scan ourselves.
+ */
+#define WCN36XX_SCAN_TIMEOUT_MS	15000
+
+static void wcn36xx_scan_timeout_work(struct work_struct *work)
+{
+	struct wcn36xx *wcn = container_of(to_delayed_work(work),
+					   struct wcn36xx, scan_timeout);
+	struct cfg80211_scan_info scan_info = {
+		.aborted = true,
+	};
+
+	mutex_lock(&wcn->scan_lock);
+	if (!wcn->scan_req) {
+		mutex_unlock(&wcn->scan_lock);
+		return;
+	}
+	wcn->scan_req = NULL;
+	mutex_unlock(&wcn->scan_lock);
+
+	wcn36xx_warn("scan did not complete in %d ms, aborting\n",
+		     WCN36XX_SCAN_TIMEOUT_MS);
+	ieee80211_scan_completed(wcn->hw, &scan_info);
+}
+
 static int wcn36xx_hw_scan(struct ieee80211_hw *hw,
 			   struct ieee80211_vif *vif,
 			   struct ieee80211_scan_request *hw_req)
 {
 	struct wcn36xx *wcn = hw->priv;
+	int ret;
 
 	if (!wcn36xx_firmware_get_feat_caps(wcn->fw_feat_caps, SCAN_OFFLOAD)) {
 		/* fallback to mac80211 software scan */
@@ -658,7 +718,19 @@ static int wcn36xx_hw_scan(struct ieee80211_hw *hw,
 	mutex_unlock(&wcn->scan_lock);
 
 	wcn36xx_smd_update_channel_list(wcn, &hw_req->req);
-	return wcn36xx_smd_start_hw_scan(wcn, vif, &hw_req->req);
+
+	ret = wcn36xx_smd_start_hw_scan(wcn, vif, &hw_req->req);
+	if (ret) {
+		/* A refused scan is never followed by an indication. */
+		mutex_lock(&wcn->scan_lock);
+		wcn->scan_req = NULL;
+		mutex_unlock(&wcn->scan_lock);
+		return ret;
+	}
+
+	schedule_delayed_work(&wcn->scan_timeout,
+			      msecs_to_jiffies(WCN36XX_SCAN_TIMEOUT_MS));
+	return 0;
 }
 
 static void wcn36xx_cancel_hw_scan(struct ieee80211_hw *hw,
@@ -1414,6 +1486,56 @@ wcn36xx_set_ieee80211_vht_caps(struct ieee80211_sta_vht_cap *vht_cap)
 	vht_cap->vht_mcs.tx_mcs_map = vht_cap->vht_mcs.rx_mcs_map;
 }
 
+/*
+ * Interface combinations.
+ *
+ * The firmware supports up to 2 BSSIDs, and this is a single radio with a
+ * single operating channel, so every interface shares one channel.
+ * Declaring combinations lets mac80211 accept a second interface:
+ *
+ *   - two APs (multi-SSID), or
+ *   - one AP plus one station (concurrent AP+STA).
+ *
+ * Without any combination mac80211 treats the wiphy as single-interface-only
+ * and rejects a second interface with -EBUSY.
+ *
+ * ADHOC/MESH are deliberately left out: mac80211 rejects any combination that
+ * permits more than one IBSS interface, and listing them makes wiphy
+ * registration fail.
+ */
+static const struct ieee80211_iface_limit wcn36xx_iface_limits_ap[] = {
+	{
+		.max = 2,
+		.types = BIT(NL80211_IFTYPE_AP),
+	},
+};
+
+static const struct ieee80211_iface_limit wcn36xx_iface_limits_ap_sta[] = {
+	{
+		.max = 1,
+		.types = BIT(NL80211_IFTYPE_AP),
+	},
+	{
+		.max = 1,
+		.types = BIT(NL80211_IFTYPE_STATION),
+	},
+};
+
+static const struct ieee80211_iface_combination wcn36xx_iface_combinations[] = {
+	{
+		.num_different_channels = 1,
+		.max_interfaces = 2,
+		.n_limits = ARRAY_SIZE(wcn36xx_iface_limits_ap),
+		.limits = wcn36xx_iface_limits_ap,
+	},
+	{
+		.num_different_channels = 1,
+		.max_interfaces = 2,
+		.n_limits = ARRAY_SIZE(wcn36xx_iface_limits_ap_sta),
+		.limits = wcn36xx_iface_limits_ap_sta,
+	},
+};
+
 static int wcn36xx_init_ieee80211(struct wcn36xx *wcn)
 {
 	static const u32 cipher_suites[] = {
@@ -1421,6 +1543,10 @@ static int wcn36xx_init_ieee80211(struct wcn36xx *wcn)
 		WLAN_CIPHER_SUITE_WEP104,
 		WLAN_CIPHER_SUITE_TKIP,
 		WLAN_CIPHER_SUITE_CCMP,
+		WLAN_CIPHER_SUITE_AES_CMAC,
+		WLAN_CIPHER_SUITE_BIP_CMAC_256,
+		WLAN_CIPHER_SUITE_BIP_GMAC_128,
+		WLAN_CIPHER_SUITE_BIP_GMAC_256,
 	};
 
 	ieee80211_hw_set(wcn->hw, TIMING_BEACON_ONLY);
@@ -1430,11 +1556,16 @@ static int wcn36xx_init_ieee80211(struct wcn36xx *wcn)
 	ieee80211_hw_set(wcn->hw, HAS_RATE_CONTROL);
 	ieee80211_hw_set(wcn->hw, SINGLE_SCAN_ON_ALL_BANDS);
 	ieee80211_hw_set(wcn->hw, REPORTS_TX_ACK_STATUS);
+	ieee80211_hw_set(wcn->hw, MFP_CAPABLE);
 
 	wcn->hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
 		BIT(NL80211_IFTYPE_AP) |
 		BIT(NL80211_IFTYPE_ADHOC) |
 		BIT(NL80211_IFTYPE_MESH_POINT);
+
+	wcn->hw->wiphy->iface_combinations = wcn36xx_iface_combinations;
+	wcn->hw->wiphy->n_iface_combinations =
+		ARRAY_SIZE(wcn36xx_iface_combinations);
 
 	wcn->hw->wiphy->bands[NL80211_BAND_2GHZ] = &wcn_band_2ghz;
 	if (wcn->rf_id != RF_IRIS_WCN3620)
@@ -1501,13 +1632,15 @@ static int wcn36xx_platform_get_resources(struct wcn36xx *wcn,
 			"tx-rings-empty", &wcn->tx_rings_empty_state_bit);
 	if (IS_ERR(wcn->tx_rings_empty_state)) {
 		wcn36xx_err("failed to get tx-rings-empty state\n");
-		return PTR_ERR(wcn->tx_rings_empty_state);
+		ret = PTR_ERR(wcn->tx_rings_empty_state);
+		goto put_enable_handle;
 	}
 
 	mmio_node = of_parse_phandle(pdev->dev.parent->of_node, "qcom,mmio", 0);
 	if (!mmio_node) {
 		wcn36xx_err("failed to acquire qcom,mmio reference\n");
-		return -EINVAL;
+		ret = -EINVAL;
+		goto put_empty_handle;
 	}
 
 	wcn->is_pronto = !!of_device_is_compatible(mmio_node, "qcom,pronto");
@@ -1551,8 +1684,97 @@ unmap_ccu:
 	iounmap(wcn->ccu_base);
 put_mmio_node:
 	of_node_put(mmio_node);
+put_empty_handle:
+	qcom_smem_state_put(wcn->tx_rings_empty_state);
+put_enable_handle:
+	qcom_smem_state_put(wcn->tx_enable_state);
 	return ret;
 }
+
+static void wcn36xx_platform_release_resources(struct wcn36xx *wcn)
+{
+	iounmap(wcn->dxe_base);
+	iounmap(wcn->ccu_base);
+	qcom_smem_state_put(wcn->tx_rings_empty_state);
+	qcom_smem_state_put(wcn->tx_enable_state);
+}
+
+/* ---- Thermal mitigation ---- */
+
+/*
+ * The firmware exposes WCN36XX_HAL_SET_THERMAL_MITIGATION_REQ (178): levels
+ * 0..4, where level 0 is normal operation and levels 1..4 progressively
+ * disable TX AMPDU aggregation and reduce transmit power. Register a thermal
+ * cooling device so the thermal core (or userspace via
+ * /sys/class/thermal/cooling_deviceN/cur_state) can drive it.
+ */
+static void wcn36xx_thermal_work(struct work_struct *work)
+{
+	struct wcn36xx *wcn = container_of(work, struct wcn36xx, thermal_work);
+	int ret;
+
+	/*
+	 * Skip until the WLAN firmware has been started at least once: the HAL
+	 * command would otherwise go unanswered and stall this work for the full
+	 * HAL_MSG_TIMEOUT.  This also makes the cooling device a no-op on a
+	 * modem-only device that never brings up a Wi-Fi interface.
+	 */
+	if (!wcn->smd_channel || wcn->first_boot)
+		return;
+
+	ret = wcn36xx_smd_set_thermal_mitigation(wcn,
+						 (u8)wcn->thermal_level);
+	if (ret)
+		wcn36xx_warn("setting thermal mitigation level %lu failed: %d\n",
+			     wcn->thermal_level, ret);
+	else
+		wcn36xx_dbg(WCN36XX_DBG_MAC,
+			    "thermal mitigation level %lu applied\n",
+			    wcn->thermal_level);
+}
+
+static int wcn36xx_thermal_get_max_state(struct thermal_cooling_device *cdev,
+					 unsigned long *state)
+{
+	*state = HAL_THERMAL_MITIGATION_LEVEL_4;
+	return 0;
+}
+
+static int wcn36xx_thermal_get_cur_state(struct thermal_cooling_device *cdev,
+					 unsigned long *state)
+{
+	struct wcn36xx *wcn = cdev->devdata;
+
+	*state = wcn->thermal_level;
+	return 0;
+}
+
+static int wcn36xx_thermal_set_cur_state(struct thermal_cooling_device *cdev,
+					 unsigned long state)
+{
+	struct wcn36xx *wcn = cdev->devdata;
+
+	if (state > HAL_THERMAL_MITIGATION_LEVEL_4)
+		return -EINVAL;
+	if (state == wcn->thermal_level)
+		return 0;
+
+	wcn->thermal_level = state;
+
+	/*
+	 * The SMD transaction blocks until the firmware replies (up to
+	 * HAL_MSG_TIMEOUT), so it must not run under the thermal zone lock the
+	 * caller holds. Defer the actual command to a workqueue.
+	 */
+	schedule_work(&wcn->thermal_work);
+	return 0;
+}
+
+static const struct thermal_cooling_device_ops wcn36xx_thermal_ops = {
+	.get_max_state	= wcn36xx_thermal_get_max_state,
+	.get_cur_state	= wcn36xx_thermal_get_cur_state,
+	.set_cur_state	= wcn36xx_thermal_set_cur_state,
+};
 
 static int wcn36xx_probe(struct platform_device *pdev)
 {
@@ -1581,6 +1803,7 @@ static int wcn36xx_probe(struct platform_device *pdev)
 	mutex_init(&wcn->conf_mutex);
 	mutex_init(&wcn->hal_mutex);
 	mutex_init(&wcn->scan_lock);
+	INIT_DELAYED_WORK(&wcn->scan_timeout, wcn36xx_scan_timeout_work);
 	__skb_queue_head_init(&wcn->amsdu);
 
 	wcn->hal_buf = devm_kmalloc(wcn->dev, WCN36XX_HAL_BUF_SIZE, GFP_KERNEL);
@@ -1633,16 +1856,26 @@ static int wcn36xx_probe(struct platform_device *pdev)
 	if (ret)
 		goto out_destroy_ept;
 
+	INIT_WORK(&wcn->thermal_work, wcn36xx_thermal_work);
+
 	wcn36xx_init_ieee80211(wcn);
 	ret = ieee80211_register_hw(wcn->hw);
 	if (ret)
-		goto out_unmap;
+		goto out_free_res;
+
+	wcn->thermal_cdev = thermal_of_cooling_device_register(
+			wcn->dev->of_node, "wcn36xx", wcn,
+			&wcn36xx_thermal_ops);
+	if (IS_ERR(wcn->thermal_cdev)) {
+		wcn36xx_warn("failed to register thermal cooling device: %ld\n",
+			     PTR_ERR(wcn->thermal_cdev));
+		wcn->thermal_cdev = NULL;
+	}
 
 	return 0;
 
-out_unmap:
-	iounmap(wcn->ccu_base);
-	iounmap(wcn->dxe_base);
+out_free_res:
+	wcn36xx_platform_release_resources(wcn);
 out_destroy_ept:
 	rpmsg_destroy_ept(wcn->smd_channel);
 out_wq:
@@ -1657,17 +1890,18 @@ static void wcn36xx_remove(struct platform_device *pdev)
 	struct wcn36xx *wcn = hw->priv;
 	wcn36xx_dbg(WCN36XX_DBG_MAC, "platform remove\n");
 
+	if (wcn->thermal_cdev)
+		thermal_cooling_device_unregister(wcn->thermal_cdev);
+	cancel_work_sync(&wcn->thermal_work);
+
 	release_firmware(wcn->nv);
 
+	WRITE_ONCE(wcn->removing, true);
 	ieee80211_unregister_hw(hw);
 
-	qcom_smem_state_put(wcn->tx_enable_state);
-	qcom_smem_state_put(wcn->tx_rings_empty_state);
+	wcn36xx_platform_release_resources(wcn);
 
 	rpmsg_destroy_ept(wcn->smd_channel);
-
-	iounmap(wcn->dxe_base);
-	iounmap(wcn->ccu_base);
 
 	__skb_queue_purge(&wcn->amsdu);
 
