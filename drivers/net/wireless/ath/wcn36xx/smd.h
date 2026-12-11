@@ -168,4 +168,6 @@ int wcn36xx_smd_exit_imps(struct wcn36xx *wcn);
 int wcn36xx_smd_add_beacon_filter(struct wcn36xx *wcn,
 				  struct ieee80211_vif *vif);
 
+int wcn36xx_smd_set_thermal_mitigation(struct wcn36xx *wcn, u8 level);
+
 #endif	/* _SMD_H_ */

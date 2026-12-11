@@ -12,6 +12,8 @@
 #include <linux/reboot-mode.h>
 #include <linux/regmap.h>
 
+#include "msm-poweroff.h"
+
 #define PON_SOFT_RB_SPARE		0x8f
 
 #define GEN1_REASON_SHIFT		2
@@ -26,6 +28,91 @@ struct qcom_pon {
 	struct reboot_mode_driver reboot_mode;
 	long reason_shift;
 };
+
+#define QPNP_PON_REVISION2_OFF		0x01
+#define QPNP_PON_WD_RST_S2_CTL2	0x57
+#define QPNP_PON_PS_HOLD_RST_CTL	0x5A
+#define QPNP_PON_PS_HOLD_RST_CTL2	0x5B
+#define QPNP_PON_RESET_EN		BIT(7)
+#define QPNP_PON_POWER_OFF_MASK		0x0F
+#define PON_POWER_OFF_WARM_RESET	0x01
+#define QPNP_PON_WD_EN			BIT(7)
+
+static int pm8916_pon_configure_warm_reset(void)
+{
+	struct device_node *np;
+	struct platform_device *pdev;
+	struct qcom_pon *pon;
+	u32 rev2 = 0;
+	u32 rst_en_reg;
+	int ret;
+
+	np = of_find_compatible_node(NULL, NULL, "qcom,pm8916-pon");
+	if (!np)
+		return -ENODEV;
+
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return -ENODEV;
+
+	pon = platform_get_drvdata(pdev);
+	if (!pon || !pon->regmap) {
+		put_device(&pdev->dev);
+		return -ENODEV;
+	}
+
+	ret = regmap_read(pon->regmap,
+			  pon->baseaddr + QPNP_PON_REVISION2_OFF,
+			  &rev2);
+	if (ret) {
+		put_device(&pdev->dev);
+		return ret;
+	}
+
+	/*
+	 * lk2nd pm8x41_reset_configure() sequence:
+	 *   PON_PS_HOLD_RESET_CTL2 = 0x0     (disable, addr 0x85B)
+	 *   udelay(300)
+	 *   PON_PS_HOLD_RESET_CTL  = 0x01    (warm reset, addr 0x85A)
+	 *   PON_PS_HOLD_RESET_CTL2 = BIT(7)  (re-enable)
+	 * For rev0 PMICs, CTL holds both enable and mode bits.
+	 */
+	rst_en_reg = (rev2 == 0) ?
+		     (pon->baseaddr + QPNP_PON_PS_HOLD_RST_CTL) :
+		     (pon->baseaddr + QPNP_PON_PS_HOLD_RST_CTL2);
+
+	ret = regmap_update_bits(pon->regmap, rst_en_reg, QPNP_PON_RESET_EN, 0);
+	if (ret) {
+		put_device(&pdev->dev);
+		return ret;
+	}
+
+	udelay(300);
+
+	ret = regmap_update_bits(pon->regmap,
+			pon->baseaddr + QPNP_PON_PS_HOLD_RST_CTL,
+			QPNP_PON_POWER_OFF_MASK, PON_POWER_OFF_WARM_RESET);
+	if (ret) {
+		put_device(&pdev->dev);
+		return ret;
+	}
+
+	ret = regmap_update_bits(pon->regmap, rst_en_reg,
+				 QPNP_PON_RESET_EN, QPNP_PON_RESET_EN);
+	if (ret) {
+		put_device(&pdev->dev);
+		return ret;
+	}
+
+	/* Clear PON watchdog (lk2nd: pm8x41_clear_pmic_watchdog -> REG_WRITE(0x857,0)) */
+	ret = regmap_update_bits(pon->regmap,
+			pon->baseaddr + QPNP_PON_WD_RST_S2_CTL2,
+			QPNP_PON_WD_EN, 0);
+
+	put_device(&pdev->dev);
+	return ret;
+}
 
 static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 				    unsigned int magic)
@@ -81,6 +168,9 @@ static int qcom_pon_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, pon);
+
+	/* Register warm-reset callback with msm-poweroff for EDL reboot */
+	msm_poweroff_register_pon_fn(pm8916_pon_configure_warm_reset);
 
 	return devm_of_platform_populate(&pdev->dev);
 }

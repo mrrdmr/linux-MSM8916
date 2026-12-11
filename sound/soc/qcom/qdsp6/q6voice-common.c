@@ -8,6 +8,9 @@
 #include "q6voice-common.h"
 
 #define APRV2_IBASIC_CMD_DESTROY_SESSION	0x0001003C
+/* The DSP replies status 1 to VSS_IPLAYBACK_CMD_STOP even on a clean stop;
+ * the vendor driver ignores the status for the playback commands. */
+#define VSS_IPLAYBACK_CMD_STOP			0x00011239
 
 #define TIMEOUT_MS	300
 
@@ -197,7 +200,8 @@ static void q6voice_session_callback(struct q6voice_session *s,
 	wake_up(&s->wait);
 }
 
-int q6voice_common_callback(struct apr_device *adev, const struct apr_resp_pkt *data)
+int q6voice_common_callback(struct apr_device *adev,
+			    const struct apr_resp_pkt *data)
 {
 	struct device *dev = &adev->dev;
 	struct q6voice_service *v = dev_get_drvdata(dev);
@@ -257,7 +261,7 @@ int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr)
 		return -ETIMEDOUT;
 	}
 
-	if (s->result > 0) {
+	if (s->result > 0 && hdr->opcode != VSS_IPLAYBACK_CMD_STOP) {
 		dev_err(s->dev, "command %#x failed with error %d\n",
 			hdr->opcode, s->result);
 		return -EIO;

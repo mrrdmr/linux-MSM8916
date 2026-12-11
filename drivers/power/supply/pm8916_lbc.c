@@ -29,6 +29,7 @@
 #define PM8916_INT_RT_STS 0x10
 
 #define PM8916_LBC_USB_USBIN_VALID BIT(1)
+#define PM8916_LBC_BAT_IF_BATT_PRES BIT(0)
 
 #define PM8916_LBC_CHGR_VDD_MAX 0x40
 #define PM8916_LBC_CHGR_VDD_SAFE 0x41
@@ -61,6 +62,8 @@ struct pm8916_lbc_charger {
 	struct regmap *regmap;
 	unsigned int reg[4];
 	bool online;
+	bool charge_enabled;
+	bool batt_present;
 	unsigned int charge_voltage_max;
 	unsigned int charge_voltage_safe;
 	unsigned int charge_current_max;
@@ -107,10 +110,17 @@ static int pm8916_lbc_charger_configure(struct pm8916_lbc_charger *chg)
 	if (ret)
 		goto error;
 
-	ret = regmap_write(chg->regmap, chg->reg[LBC_CHGR] + PM8916_LBC_CHGR_CHG_CTRL,
-			   PM8916_LBC_CHGR_CHG_EN | PM8916_LBC_CHGR_PSTG_EN);
-	if (ret)
-		goto error;
+	{
+		u8 ctrl = PM8916_LBC_CHGR_PSTG_EN;
+
+		if (chg->charge_enabled)
+			ctrl |= PM8916_LBC_CHGR_CHG_EN;
+		ret = regmap_write(chg->regmap,
+				   chg->reg[LBC_CHGR] + PM8916_LBC_CHGR_CHG_CTRL,
+				   ctrl);
+		if (ret)
+			goto error;
+	}
 
 	return ret;
 
@@ -138,6 +148,14 @@ static int pm8916_lbc_charger_get_property(struct power_supply *psy,
 		val->intval = chg->charge_current_max;
 		return 0;
 
+	case POWER_SUPPLY_PROP_CHARGE_ENABLED:
+		val->intval = chg->charge_enabled;
+		return 0;
+
+	case POWER_SUPPLY_PROP_PRESENT:
+		val->intval = chg->batt_present;
+		return 0;
+
 	default:
 		return -EINVAL;
 	};
@@ -153,6 +171,10 @@ static int pm8916_lbc_charger_set_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		chg->charge_current_max = val->intval;
 		return pm8916_lbc_charger_configure(chg);
+
+	case POWER_SUPPLY_PROP_CHARGE_ENABLED:
+		chg->charge_enabled = val->intval ? true : false;
+		return pm8916_lbc_charger_configure(chg);
 	default:
 		return -EINVAL;
 	}
@@ -164,6 +186,8 @@ static int pm8916_lbc_charger_property_is_writeable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		return true;
+	case POWER_SUPPLY_PROP_CHARGE_ENABLED:
+		return true;
 	default:
 		return false;
 	}
@@ -173,7 +197,29 @@ static enum power_supply_property pm8916_lbc_charger_properties[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
+	POWER_SUPPLY_PROP_CHARGE_ENABLED,
+	POWER_SUPPLY_PROP_PRESENT,
 };
+
+static irqreturn_t pm8916_lbc_batt_pres_irq(int irq, void *data)
+{
+	struct pm8916_lbc_charger *chg = data;
+	unsigned int tmp;
+	int ret;
+
+	ret = regmap_read(chg->regmap, chg->reg[LBC_BAT_IF] + PM8916_INT_RT_STS, &tmp);
+	if (ret)
+		return IRQ_HANDLED;
+
+	chg->batt_present = !!(tmp & PM8916_LBC_BAT_IF_BATT_PRES);
+
+	if (!chg->batt_present)
+		dev_warn(chg->dev, "battery removed\n");
+
+	power_supply_changed(chg->charger);
+
+	return IRQ_HANDLED;
+}
 
 static irqreturn_t pm8916_lbc_charger_state_changed_irq(int irq, void *data)
 {
@@ -257,6 +303,7 @@ static int pm8916_lbc_charger_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	chg->dev = dev;
+	chg->charge_enabled = true;
 
 	chg->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chg->regmap)
@@ -334,6 +381,21 @@ static int pm8916_lbc_charger_probe(struct platform_device *pdev)
 					IRQF_ONESHOT, "pm8916_lbc", chg);
 	if (ret)
 		return ret;
+
+	irq = platform_get_irq_byname(pdev, "bat_pres");
+	if (irq < 0)
+		return irq;
+
+	ret = devm_request_threaded_irq(dev, irq, NULL, pm8916_lbc_batt_pres_irq,
+					IRQF_ONESHOT, "pm8916_lbc_bat_pres", chg);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(chg->regmap, chg->reg[LBC_BAT_IF] + PM8916_INT_RT_STS, &tmp);
+	if (ret)
+		goto comm_error;
+
+	chg->batt_present = !!(tmp & PM8916_LBC_BAT_IF_BATT_PRES);
 
 	ret = regmap_read(chg->regmap, chg->reg[LBC_USB] + PM8916_INT_RT_STS, &tmp);
 	if (ret)

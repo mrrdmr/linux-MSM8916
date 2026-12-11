@@ -127,7 +127,17 @@ static void ifb_ri_tasklet(struct tasklet_struct *t)
 		if (!skb->from_ingress) {
 			dev_queue_xmit(skb);
 		} else {
-			skb_pull_rcsum(skb, skb->mac_len);
+			/*
+			 * Pull back the L2 header mirred pushed for us, if it
+			 * pushed one at all. On an L3 ingress (raw-IP wwan,
+			 * tunnels, PPP) skb->data already points at the network
+			 * header and skb->mac_len is the wrapped
+			 * network_header - mac_header value; pulling that many
+			 * bytes walks off the buffer and BUGs in skb_pull().
+			 */
+			if (skb->data != skb_network_header(skb) &&
+			    skb->mac_len <= skb->len)
+				skb_pull_rcsum(skb, skb->mac_len);
 			netif_receive_skb(skb);
 		}
 	}

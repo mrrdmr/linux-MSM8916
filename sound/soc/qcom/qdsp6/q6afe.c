@@ -44,6 +44,11 @@
 #define AFE_PARAM_ID_SLIMBUS_CONFIG    0x00010212
 #define AFE_PARAM_ID_I2S_CONFIG	0x0001020D
 #define AFE_PARAM_ID_TDM_CONFIG	0x0001029D
+#define AFE_PARAM_ID_INTERNAL_BT_FM_CONFIG	0x00010211
+#define AFE_PARAM_ID_PSEUDO_PORT_CONFIG	0x00010219
+#define AFE_API_VERSION_INTERNAL_BT_FM_CONFIG	0x1
+#define AFE_API_VERSION_PSEUDO_PORT_CONFIG	0x1
+#define AFE_PSEUDOPORT_TIMING_MODE_TIMER	0x1
 #define AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG	0x00010297
 #define AFE_PARAM_ID_CODEC_DMA_CONFIG	0x000102B8
 #define AFE_PARAM_ID_USB_AUDIO_CONFIG    0x000102A4
@@ -118,6 +123,11 @@
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_5_TX      0x400b
 /* SLIMbus Rx port on channel 6. */
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_RX      0x400c
+#define AFE_PORT_ID_INTERNAL_BT_SCO_RX      0x3000
+#define AFE_PORT_ID_INTERNAL_BT_SCO_TX      0x3001
+#define AFE_PORT_ID_VOICE_RECORD_RX         0x8003
+#define AFE_PORT_ID_VOICE_RECORD_TX         0x8004
+#define AFE_PORT_ID_VOICE_PLAYBACK_TX       0x8005
 /* SLIMbus Tx port on channel 6. */
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_TX      0x400d
 #define AFE_PORT_ID_PRIMARY_MI2S_RX         0x1000
@@ -620,7 +630,26 @@ struct afe_param_id_usb_audio_svc_interval {
 	u32	svc_interval;
 } __packed;
 
+struct afe_param_id_internal_bt_fm_cfg {
+	u32	bt_fm_cfg_minor_version;
+	u16	num_channels;
+	u16	bit_width;
+	u32	sample_rate;
+} __packed;
+
+struct afe_param_id_pseudo_port_cfg {
+	u32	pseud_port_cfg_minor_version;
+	u16	bit_width;
+	u16	num_channels;
+	u16	data_format;
+	u16	timing_mode;
+	u32	sample_rate;
+	u16	reserved;
+} __packed;
+
 union afe_port_config {
+	struct afe_param_id_internal_bt_fm_cfg	int_bt_cfg;
+	struct afe_param_id_pseudo_port_cfg	pseudo_cfg;
 	struct afe_param_id_hdmi_multi_chan_audio_cfg hdmi_multi_ch;
 	struct afe_param_id_slimbus_cfg           slim_cfg;
 	struct afe_param_id_i2s_cfg	i2s_cfg;
@@ -655,6 +684,8 @@ struct q6afe_port {
 	int token;
 	int id;
 	int cfg_type;
+	/* Size of the port config payload, 0: whole union (as before) */
+	int cfg_size;
 	struct q6afe *afe;
 	struct kref refcount;
 	struct list_head node;
@@ -803,6 +834,16 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 				SECONDARY_TDM_RX_7, 1, 1},
 	[SECONDARY_TDM_TX_7] =  { AFE_PORT_ID_SECONDARY_TDM_TX_7,
 				SECONDARY_TDM_TX_7, 0, 1},
+	[INT_BT_SCO_RX] = { AFE_PORT_ID_INTERNAL_BT_SCO_RX,
+				INT_BT_SCO_RX, 1, 0},
+	[INT_BT_SCO_TX] = { AFE_PORT_ID_INTERNAL_BT_SCO_TX,
+				INT_BT_SCO_TX, 0, 0},
+	[VOICE_RECORD_RX] = { AFE_PORT_ID_VOICE_RECORD_RX,
+				VOICE_RECORD_RX, 0, 0},
+	[VOICE_RECORD_TX] = { AFE_PORT_ID_VOICE_RECORD_TX,
+				VOICE_RECORD_TX, 0, 0},
+	[VOICE_PLAYBACK_TX] = { AFE_PORT_ID_VOICE_PLAYBACK_TX,
+				VOICE_PLAYBACK_TX, 1, 0},
 	[TERTIARY_TDM_RX_0] =  { AFE_PORT_ID_TERTIARY_TDM_RX,
 				TERTIARY_TDM_RX_0, 1, 1},
 	[TERTIARY_TDM_TX_0] =  { AFE_PORT_ID_TERTIARY_TDM_TX,
@@ -1703,6 +1744,48 @@ void q6afe_cdc_dma_port_prepare(struct q6afe_port *port,
 		dma_cfg->active_channels_mask = (1 << cfg->num_channels) - 1;
 }
 EXPORT_SYMBOL_GPL(q6afe_cdc_dma_port_prepare);
+
+/**
+ * q6afe_bt_port_prepare() - Prepare an internal BT SCO afe port.
+ *
+ * @port: Instance of afe port
+ * @cfg: rate/width/channels for the port
+ */
+void q6afe_bt_port_prepare(struct q6afe_port *port,
+			   struct q6afe_simple_cfg *cfg)
+{
+	struct afe_param_id_internal_bt_fm_cfg *bt = &port->port_cfg.int_bt_cfg;
+
+	bt->bt_fm_cfg_minor_version = AFE_API_VERSION_INTERNAL_BT_FM_CONFIG;
+	bt->num_channels = cfg->num_channels;
+	bt->bit_width = cfg->bit_width;
+	bt->sample_rate = cfg->sample_rate;
+	port->cfg_size = sizeof(*bt);
+}
+EXPORT_SYMBOL_GPL(q6afe_bt_port_prepare);
+
+/**
+ * q6afe_pseudo_port_prepare() - Prepare a pseudo afe port
+ * (voice record taps, in-call playback).
+ *
+ * @port: Instance of afe port
+ * @cfg: rate/width/channels for the port
+ */
+void q6afe_pseudo_port_prepare(struct q6afe_port *port,
+			       struct q6afe_simple_cfg *cfg)
+{
+	struct afe_param_id_pseudo_port_cfg *ps = &port->port_cfg.pseudo_cfg;
+
+	ps->pseud_port_cfg_minor_version = AFE_API_VERSION_PSEUDO_PORT_CONFIG;
+	ps->bit_width = cfg->bit_width;
+	ps->num_channels = cfg->num_channels;
+	ps->data_format = 0;
+	ps->timing_mode = AFE_PSEUDOPORT_TIMING_MODE_TIMER;
+	ps->sample_rate = cfg->sample_rate;
+	ps->reserved = 0;
+	port->cfg_size = sizeof(*ps);
+}
+EXPORT_SYMBOL_GPL(q6afe_pseudo_port_prepare);
 /**
  * q6afe_port_start() - Start a afe port
  *
@@ -1721,7 +1804,7 @@ int q6afe_port_start(struct q6afe_port *port)
 
 	ret  = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
 				       AFE_MODULE_AUDIO_DEV_INTERFACE,
-				       sizeof(port->port_cfg));
+				       port->cfg_size ?: sizeof(port->port_cfg));
 	if (ret) {
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
@@ -1855,6 +1938,15 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 		break;
 	case AFE_PORT_ID_USB_RX:
 		cfg_type = AFE_PARAM_ID_USB_AUDIO_CONFIG;
+		break;
+	case AFE_PORT_ID_INTERNAL_BT_SCO_RX:
+	case AFE_PORT_ID_INTERNAL_BT_SCO_TX:
+		cfg_type = AFE_PARAM_ID_INTERNAL_BT_FM_CONFIG;
+		break;
+	case AFE_PORT_ID_VOICE_RECORD_RX:
+	case AFE_PORT_ID_VOICE_RECORD_TX:
+	case AFE_PORT_ID_VOICE_PLAYBACK_TX:
+		cfg_type = AFE_PARAM_ID_PSEUDO_PORT_CONFIG;
 		break;
 	default:
 		dev_err(dev, "Invalid port id 0x%x\n", port_id);

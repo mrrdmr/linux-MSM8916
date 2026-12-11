@@ -8,6 +8,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/devcoredump.h>
 #include <linux/dma-mapping.h>
@@ -102,6 +103,7 @@
 
 /* QDSP6SS_GFMUX_CTL */
 #define Q6SS_CLK_ENABLE			BIT(1)
+#define Q6SS_CLK_SRC_SWITCH_CLK_OVR	BIT(8)
 
 /* QDSP6SS_PWR_CTL */
 #define Q6SS_L2DATA_SLP_NRET_N_0	BIT(0)
@@ -243,6 +245,12 @@ struct q6v5 {
 	struct qcom_rproc_ssr ssr_subdev;
 	struct qcom_sysmon *sysmon;
 	struct platform_device *bam_dmux;
+
+	struct work_struct restart_work;
+	struct dentry *restart_dentry;
+	atomic_t restart_count;
+	atomic_t restart_pending;
+
 	bool need_mem_protection;
 	bool need_pas_mem_setup;
 	bool has_alt_reset;
@@ -927,7 +935,14 @@ static int q6v5proc_reset(struct q6v5 *qproc)
 
 	/* Turn on core clock */
 	val = readl(qproc->reg_base + QDSP6SS_GFMUX_CTL_REG);
-	val |= Q6SS_CLK_ENABLE;
+	/*
+	 * Match the downstream/Android q6v56 power-up path, which forces the
+	 * clock on during a source switch (pil-q6v5.c).  The live Android
+	 * GFMUX_CTL reads BIT(1)|BIT(8).  The dev_info records the value the
+	 * bootloader left behind, so a null result is interpretable.
+	 */
+	dev_info(qproc->dev, "GFMUX_CTL pre-write: %#010x\n", val);
+	val |= Q6SS_CLK_ENABLE | Q6SS_CLK_SRC_SWITCH_CLK_OVR;
 	writel(val, qproc->reg_base + QDSP6SS_GFMUX_CTL_REG);
 
 	/* Start core execution */
@@ -2066,6 +2081,146 @@ static int q6v5_alloc_memory_region(struct q6v5 *qproc)
 	return 0;
 }
 
+/*
+ * Android-parity clean-restart interface.
+ *
+ * Android's subsystem_restart framework exposes
+ * /sys/kernel/debug/msm_subsys/<name>; writing "restart" there shuts the
+ * subsystem down and powers it back up from a workqueue
+ * (subsystem_restart_wq_func()).  The mainline remoteproc stack has no
+ * equivalent: the only lever is the synchronous remoteproc0/state sysfs file,
+ * whose stop path blocks the caller inside the q6v5 force-stop handshake --
+ * and a caller blocked there can be caught by the PMIC watchdog when the
+ * handshake never completes.
+ *
+ * Provide the same node for the modem so the pre-emptive SSR watchdog can ask
+ * for a restart without ever blocking on the handshake.  The restart is
+ * deliberately asynchronous: the write returns immediately and the stop /
+ * power-up pair runs on the system workqueue, exactly as Android does.
+ *
+ * Unlike Android's sequence this collects no ramdump on the way down.  A
+ * pre-emptive restart is not a crash, and dumping the modem carveout is both
+ * slow and -- on HMU05, where modem memory is TrustZone-protected -- able to
+ * abort.  Use the remoteproc "coredump"/"crash" debugfs instruments when a
+ * dump is actually wanted.
+ */
+static void q6v5_restart_work(struct work_struct *work)
+{
+	struct q6v5 *qproc = container_of(work, struct q6v5, restart_work);
+	struct rproc *rproc = qproc->rproc;
+	int ret;
+
+	dev_info(qproc->dev, "msm_subsys: restarting %s\n", rproc->name);
+
+	if (rproc->state == RPROC_RUNNING || rproc->state == RPROC_ATTACHED) {
+		/*
+		 * rproc_shutdown() is reference-counted: it powers the
+		 * subsystem off only when the last user drops its reference.
+		 * rproc_boot() bumps that count even when it short-circuits on
+		 * an already-running rproc, so a stray duplicate "start" on
+		 * .../remoteproc0/state inflates it and the shutdown then
+		 * returns success without stopping anything -- the restart
+		 * would silently no-op and the pre-emptive SSR watchdog would
+		 * never cycle the modem.  A restart is a deliberate, privileged
+		 * reset, so collapse the count to a single reference first;
+		 * shutdown then owns the last one and really stops the
+		 * subsystem (the re-boot below leaves it healed at 1).
+		 */
+		atomic_set(&rproc->power, 1);
+
+		ret = rproc_shutdown(rproc);
+		if (ret) {
+			dev_err(qproc->dev,
+				"msm_subsys: shutdown of %s failed: %d\n",
+				rproc->name, ret);
+			goto out;
+		}
+
+		if (rproc->state != RPROC_OFFLINE) {
+			dev_warn(qproc->dev,
+				 "msm_subsys: %s still up after shutdown (power reference held elsewhere)\n",
+				 rproc->name);
+			goto out;
+		}
+	} else if (rproc->state != RPROC_OFFLINE) {
+		dev_err(qproc->dev, "msm_subsys: %s is not running (state %d)\n",
+			rproc->name, rproc->state);
+		goto out;
+	}
+
+	ret = rproc_boot(rproc);
+	if (ret)
+		dev_err(qproc->dev, "msm_subsys: power-up of %s failed: %d\n",
+			rproc->name, ret);
+	else
+		atomic_inc(&qproc->restart_count);
+
+out:
+	atomic_set(&qproc->restart_pending, 0);
+}
+
+static ssize_t q6v5_restart_read(struct file *filp, char __user *ubuf,
+				 size_t cnt, loff_t *ppos)
+{
+	struct q6v5 *qproc = filp->private_data;
+	char buf[16];
+	int len;
+
+	len = scnprintf(buf, sizeof(buf), "%d\n",
+			atomic_read(&qproc->restart_count));
+
+	return simple_read_from_buffer(ubuf, cnt, ppos, buf, len);
+}
+
+static ssize_t q6v5_restart_write(struct file *filp, const char __user *ubuf,
+				  size_t cnt, loff_t *ppos)
+{
+	struct q6v5 *qproc = filp->private_data;
+	char buf[16];
+
+	cnt = min(cnt, sizeof(buf) - 1);
+	if (copy_from_user(buf, ubuf, cnt))
+		return -EFAULT;
+	buf[cnt] = '\0';
+
+	if (strcmp(strstrip(buf), "restart"))
+		return -EINVAL;
+
+	if (atomic_xchg(&qproc->restart_pending, 1))
+		return -EBUSY;
+
+	schedule_work(&qproc->restart_work);
+
+	return cnt;
+}
+
+static const struct file_operations q6v5_restart_fops = {
+	.open = simple_open,
+	.read = q6v5_restart_read,
+	.write = q6v5_restart_write,
+	.llseek = generic_file_llseek,
+};
+
+static struct dentry *q6v5_msm_subsys_dir;
+
+static void q6v5_restart_debugfs_add(struct q6v5 *qproc)
+{
+	if (!q6v5_msm_subsys_dir)
+		q6v5_msm_subsys_dir = debugfs_create_dir("msm_subsys", NULL);
+	if (IS_ERR_OR_NULL(q6v5_msm_subsys_dir))
+		return;
+
+	qproc->restart_dentry = debugfs_create_file("modem", 0644,
+						    q6v5_msm_subsys_dir,
+						    qproc, &q6v5_restart_fops);
+}
+
+static void q6v5_restart_debugfs_remove(struct q6v5 *qproc)
+{
+	debugfs_remove(qproc->restart_dentry);
+	qproc->restart_dentry = NULL;
+}
+
 static int q6v5_probe(struct platform_device *pdev)
 {
 	const struct rproc_hexagon_res *desc;
@@ -2216,6 +2371,9 @@ static int q6v5_probe(struct platform_device *pdev)
 	qproc->bam_dmux = of_platform_device_create(node, NULL, &pdev->dev);
 	of_node_put(node);
 
+	INIT_WORK(&qproc->restart_work, q6v5_restart_work);
+	q6v5_restart_debugfs_add(qproc);
+
 	return 0;
 
 remove_sysmon_subdev:
@@ -2234,6 +2392,9 @@ static void q6v5_remove(struct platform_device *pdev)
 {
 	struct q6v5 *qproc = platform_get_drvdata(pdev);
 	struct rproc *rproc = qproc->rproc;
+
+	cancel_work_sync(&qproc->restart_work);
+	q6v5_restart_debugfs_remove(qproc);
 
 	if (qproc->bam_dmux)
 		of_platform_device_destroy(&qproc->bam_dmux->dev, NULL);
@@ -2930,7 +3091,19 @@ static struct platform_driver q6v5_driver = {
 		.of_match_table = q6v5_of_match,
 	},
 };
-module_platform_driver(q6v5_driver);
+static int __init q6v5_driver_init(void)
+{
+	return platform_driver_register(&q6v5_driver);
+}
+module_init(q6v5_driver_init);
+
+static void __exit q6v5_driver_exit(void)
+{
+	platform_driver_unregister(&q6v5_driver);
+	debugfs_remove_recursive(q6v5_msm_subsys_dir);
+	q6v5_msm_subsys_dir = NULL;
+}
+module_exit(q6v5_driver_exit);
 
 MODULE_DESCRIPTION("Qualcomm Self-authenticating modem remoteproc driver");
 MODULE_LICENSE("GPL v2");

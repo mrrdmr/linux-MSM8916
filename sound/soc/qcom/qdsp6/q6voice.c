@@ -23,6 +23,13 @@ struct q6voice_path {
 
 	enum q6voice_path_type type;
 	int tx_port, rx_port;
+	int session;		/* enum q6voice_session_name */
+	int record;		/* Q6VOICE_RECORD_* wanted */
+	bool playback;		/* in-call playback wanted */
+	int record_on;		/* taps active in the DSP */
+	bool playback_on;
+	bool tx_mute;		/* mic muted (vocproc TX) wanted */
+	bool tx_mute_on;
 	/* Serialize access to voice path session */
 	struct mutex lock;
 	struct q6voice_path_runtime *runtime;
@@ -32,6 +39,84 @@ struct q6voice {
 	struct device *dev;
 	struct q6voice_path paths[Q6VOICE_PATH_COUNT];
 };
+
+static const char *q6voice_session_str(struct q6voice_path *p)
+{
+	return p->session == Q6VOICE_SESSION_VOLTE ? "default volte voice" :
+						     "default modem voice";
+}
+
+/* Bring the record taps and in-call playback in line with what is wanted. */
+static void q6voice_path_update_cvs(struct q6voice_path *p)
+{
+	struct device *dev = p->v->dev;
+	struct q6voice_session *cvs;
+	int ret;
+
+	if (!p->runtime || p->runtime->started != 3)
+		return;
+
+	cvs = p->runtime->sessions[Q6VOICE_SERVICE_CVS];
+	if (!cvs && (p->record || p->playback)) {
+		cvs = q6cvs_session_create(p->type, q6voice_session_str(p));
+		if (IS_ERR(cvs)) {
+			dev_err(dev, "failed to create cvs session: %ld\n",
+				PTR_ERR(cvs));
+			return;
+		}
+		p->runtime->sessions[Q6VOICE_SERVICE_CVS] = cvs;
+	}
+	if (!cvs)
+		return;
+
+	if (p->record != p->record_on) {
+		/* The taps can only be changed by stopping the recording */
+		if (p->record_on) {
+			ret = q6cvs_record(cvs, false, false);
+			if (ret)
+				dev_err(dev, "failed to stop record: %d\n", ret);
+			p->record_on = 0;
+		}
+		if (p->record) {
+			ret = q6cvs_record(cvs, p->record & Q6VOICE_RECORD_RX,
+					   p->record & Q6VOICE_RECORD_TX);
+			if (ret)
+				dev_err(dev, "failed to start record: %d\n", ret);
+			else
+				p->record_on = p->record;
+		}
+	}
+
+	if (p->playback != p->playback_on) {
+		ret = q6cvs_playback(cvs, p->playback);
+		if (ret)
+			dev_err(dev, "failed to %s playback: %d\n",
+				p->playback ? "start" : "stop", ret);
+		else
+			p->playback_on = p->playback;
+	}
+}
+
+/* Bring the vocproc TX mute in line with what is wanted. */
+static void q6voice_path_update_mute(struct q6voice_path *p)
+{
+	struct q6voice_session *cvp;
+	int ret;
+
+	if (!p->runtime || p->runtime->started != 3)
+		return;
+
+	cvp = p->runtime->sessions[Q6VOICE_SERVICE_CVP];
+	if (!cvp || p->tx_mute == p->tx_mute_on)
+		return;
+
+	ret = q6cvp_mute(cvp, true, p->tx_mute);
+	if (ret)
+		dev_err(p->v->dev, "failed to %smute tx: %d\n",
+			p->tx_mute ? "" : "un", ret);
+	else
+		p->tx_mute_on = p->tx_mute;
+}
 
 static int q6voice_path_start(struct q6voice_path *p)
 {
@@ -43,7 +128,7 @@ static int q6voice_path_start(struct q6voice_path *p)
 
 	mvm = p->runtime->sessions[Q6VOICE_SERVICE_MVM];
 	if (!mvm) {
-		mvm = q6mvm_session_create(p->type);
+		mvm = q6mvm_session_create(p->type, q6voice_session_str(p));
 		if (IS_ERR(mvm))
 			return PTR_ERR(mvm);
 		p->runtime->sessions[Q6VOICE_SERVICE_MVM] = mvm;
@@ -120,6 +205,9 @@ int q6voice_start(struct q6voice *v, enum q6voice_path_type path, bool capture)
 		goto out;
 	}
 
+	q6voice_path_update_mute(p);
+	q6voice_path_update_cvs(p);
+
 out:
 	mutex_unlock(&p->lock);
 	return ret;
@@ -134,6 +222,18 @@ static void q6voice_path_stop(struct q6voice_path *p)
 	int ret;
 
 	dev_dbg(dev, "stop path %d\n", p->type);
+
+	if (p->runtime->sessions[Q6VOICE_SERVICE_CVS]) {
+		struct q6voice_session *cvs = p->runtime->sessions[Q6VOICE_SERVICE_CVS];
+
+		if (p->playback_on)
+			q6cvs_playback(cvs, false);
+		if (p->record_on)
+			q6cvs_record(cvs, false, false);
+	}
+	p->playback_on = false;
+	p->record_on = 0;
+	p->tx_mute_on = false;
 
 	ret = q6mvm_start(mvm, false);
 	if (ret)
@@ -259,6 +359,86 @@ void q6voice_set_port(struct q6voice *v, enum q6voice_path_type path,
 		p->rx_port = index;
 }
 EXPORT_SYMBOL_GPL(q6voice_set_port);
+
+int q6voice_get_session(struct q6voice *v, enum q6voice_path_type path)
+{
+	return v->paths[path].session;
+}
+EXPORT_SYMBOL_GPL(q6voice_get_session);
+
+int q6voice_set_session(struct q6voice *v, enum q6voice_path_type path,
+			int session)
+{
+	struct q6voice_path *p = &v->paths[path];
+	int ret = 0;
+
+	mutex_lock(&p->lock);
+	/* The session name is used when the path starts */
+	if (p->runtime && p->runtime->started)
+		ret = -EBUSY;
+	else
+		p->session = session;
+	mutex_unlock(&p->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6voice_set_session);
+
+int q6voice_get_record(struct q6voice *v, enum q6voice_path_type path)
+{
+	return v->paths[path].record;
+}
+EXPORT_SYMBOL_GPL(q6voice_get_record);
+
+int q6voice_set_record(struct q6voice *v, enum q6voice_path_type path,
+		       int mask)
+{
+	struct q6voice_path *p = &v->paths[path];
+
+	mutex_lock(&p->lock);
+	p->record = mask & (Q6VOICE_RECORD_RX | Q6VOICE_RECORD_TX);
+	q6voice_path_update_cvs(p);
+	mutex_unlock(&p->lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6voice_set_record);
+
+int q6voice_get_playback(struct q6voice *v, enum q6voice_path_type path)
+{
+	return v->paths[path].playback;
+}
+EXPORT_SYMBOL_GPL(q6voice_get_playback);
+
+int q6voice_set_playback(struct q6voice *v, enum q6voice_path_type path,
+			 bool state)
+{
+	struct q6voice_path *p = &v->paths[path];
+
+	mutex_lock(&p->lock);
+	p->playback = state;
+	q6voice_path_update_cvs(p);
+	mutex_unlock(&p->lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6voice_set_playback);
+
+int q6voice_get_tx_mute(struct q6voice *v, enum q6voice_path_type path)
+{
+	return v->paths[path].tx_mute;
+}
+EXPORT_SYMBOL_GPL(q6voice_get_tx_mute);
+
+int q6voice_set_tx_mute(struct q6voice *v, enum q6voice_path_type path,
+			bool mute)
+{
+	struct q6voice_path *p = &v->paths[path];
+
+	mutex_lock(&p->lock);
+	p->tx_mute = mute;
+	q6voice_path_update_mute(p);
+	mutex_unlock(&p->lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6voice_set_tx_mute);
 
 MODULE_AUTHOR("Stephan Gerhold <stephan@gerhold.net>");
 MODULE_DESCRIPTION("Q6Voice driver");
