@@ -3,6 +3,7 @@
 /dts-v1/;
 
 #include "msm8916-ufi.dtsi"
+#include "msm8916-ufi-voice.dtsi"
 
 / {
 	model = "uz801 v3.0 4G Modem Stick";
@@ -15,10 +16,12 @@
 
 &led_b {
 	gpios = <&tlmm 6 GPIO_ACTIVE_HIGH>;
+	function = LED_FUNCTION_WLAN;
 };
 
 &led_g {
 	gpios = <&tlmm 8 GPIO_ACTIVE_HIGH>;
+	function = LED_FUNCTION_WAN;
 };
 
 &led_r {
@@ -32,4 +35,18 @@
 
 &gpio_leds_default {
 	pins = "gpio6", "gpio7", "gpio8";
+};
+
+/*
+ * Keep the modem's A2 (BAM) power domain alive on the UZ801 board.
+ *
+ * UZ801 shares the same HiMI baseband family as HMU05/UF02 and is exposed
+ * to the same A2 quiesce wedge (a2_power.c:1189).  The driver turns this
+ * property into pm_runtime_forbid() on &bam_dmux, i.e. it holds
+ * power/control=on forever -- the same thing the userspace modem-a2-hold
+ * script used to do.  UFI001B and MF800B do not set it and keep the normal
+ * runtime-suspend behaviour.
+ */
+&bam_dmux {
+	qcom,a2-pin;
 };

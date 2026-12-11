@@ -3,6 +3,7 @@
 /dts-v1/;
 
 #include "msm8916-ufi.dtsi"
+#include "msm8916-ufi-voice.dtsi"
 
 / {
 	model = "ufi-001c/ufi-001b 4G Modem Stick";

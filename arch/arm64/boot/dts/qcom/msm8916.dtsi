@@ -29,7 +29,7 @@
 		reg = <0 0x80000000 0 0>;
 	};
 
-	reserved-memory {
+	reserved_memory: reserved-memory {
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
@@ -151,9 +151,11 @@
 			enable-method = "psci";
 			clocks = <&apcs>;
 			operating-points-v2 = <&cpu_opp_table>;
+			interconnects = <&bimc MASTER_AMPSS_M0 &bimc SLAVE_EBI_CH0>;
+			interconnect-names = "cpu-mem";
 			#cooling-cells = <2>;
-			power-domains = <&cpu_pd0>;
-			power-domain-names = "psci";
+			power-domains = <&cpu_pd0>, <&cpr>;
+			power-domain-names = "psci", "cpr";
 			qcom,acc = <&cpu0_acc>;
 			qcom,saw = <&cpu0_saw>;
 		};
@@ -166,9 +168,11 @@
 			enable-method = "psci";
 			clocks = <&apcs>;
 			operating-points-v2 = <&cpu_opp_table>;
+			interconnects = <&bimc MASTER_AMPSS_M0 &bimc SLAVE_EBI_CH0>;
+			interconnect-names = "cpu-mem";
 			#cooling-cells = <2>;
-			power-domains = <&cpu_pd1>;
-			power-domain-names = "psci";
+			power-domains = <&cpu_pd1>, <&cpr>;
+			power-domain-names = "psci", "cpr";
 			qcom,acc = <&cpu1_acc>;
 			qcom,saw = <&cpu1_saw>;
 		};
@@ -181,9 +185,11 @@
 			enable-method = "psci";
 			clocks = <&apcs>;
 			operating-points-v2 = <&cpu_opp_table>;
+			interconnects = <&bimc MASTER_AMPSS_M0 &bimc SLAVE_EBI_CH0>;
+			interconnect-names = "cpu-mem";
 			#cooling-cells = <2>;
-			power-domains = <&cpu_pd2>;
-			power-domain-names = "psci";
+			power-domains = <&cpu_pd2>, <&cpr>;
+			power-domain-names = "psci", "cpr";
 			qcom,acc = <&cpu2_acc>;
 			qcom,saw = <&cpu2_saw>;
 		};
@@ -196,9 +202,11 @@
 			enable-method = "psci";
 			clocks = <&apcs>;
 			operating-points-v2 = <&cpu_opp_table>;
+			interconnects = <&bimc MASTER_AMPSS_M0 &bimc SLAVE_EBI_CH0>;
+			interconnect-names = "cpu-mem";
 			#cooling-cells = <2>;
-			power-domains = <&cpu_pd3>;
-			power-domain-names = "psci";
+			power-domains = <&cpu_pd3>, <&cpr>;
+			power-domain-names = "psci", "cpr";
 			qcom,acc = <&cpu3_acc>;
 			qcom,saw = <&cpu3_saw>;
 		};
@@ -244,20 +252,42 @@
 	};
 
 	cpu_opp_table: opp-table-cpu {
-		compatible = "operating-points-v2";
+		compatible = "operating-points-v2-kryo-cpu";
 		opp-shared;
 
 		opp-200000000 {
 			opp-hz = /bits/ 64 <200000000>;
+			opp-peak-kBps = <3200000>;
+			required-opps = <&cpr_opp1>;
 		};
 		opp-400000000 {
 			opp-hz = /bits/ 64 <400000000>;
+			opp-peak-kBps = <3200000>;
+			required-opps = <&cpr_opp2>;
 		};
 		opp-800000000 {
 			opp-hz = /bits/ 64 <800000000>;
+			opp-peak-kBps = <3200000>;
+			required-opps = <&cpr_opp3>;
 		};
-		opp-998400000 {
-			opp-hz = /bits/ 64 <998400000>;
+	};
+
+	cpr_opp_table: opp-table-cpr {
+		compatible = "operating-points-v2-qcom-level";
+
+		cpr_opp1: opp1 {
+			opp-level = <1>;
+			qcom,opp-fuse-level = <1>;	/* SVS */
+		};
+
+		cpr_opp2: opp2 {
+			opp-level = <2>;
+			qcom,opp-fuse-level = <1>;	/* SVS */
+		};
+
+		cpr_opp3: opp3 {
+			opp-level = <3>;
+			qcom,opp-fuse-level = <2>;	/* NORMAL */
 		};
 	};
 
@@ -338,6 +368,16 @@
 
 	rpm: remoteproc {
 		compatible = "qcom,msm8916-rpm-proc", "qcom,rpm-proc";
+
+		master-stats {
+			compatible = "qcom,rpm-master-stats";
+			qcom,rpm-msg-ram = <&apss_master_stats>,
+					   <&mpss_master_stats>,
+					   <&pronto_master_stats>;
+			qcom,master-names = "APSS",
+					    "MPSS",
+					    "PRONTO";
+		};
 
 		smd-edge {
 			interrupts = <GIC_SPI 168 IRQ_TYPE_EDGE_RISING>;
@@ -486,6 +526,19 @@
 			reg = <0x004ab000 0x4>;
 		};
 
+		qcom,msm-imem@8600000 {
+			compatible = "qcom,msm-imem", "syscon", "simple-mfd";
+			reg = <0x08600000 0x1000>;
+			ranges = <0x0 0x08600000 0x1000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			emergency_download_mode@fe0 {
+				compatible = "qcom,msm-imem-emergency_download_mode";
+				reg = <0xfe0 12>;
+			};
+		};
+
 		qfprom: qfprom@5c000 {
 			compatible = "qcom,msm8916-qfprom", "qcom,qfprom";
 			reg = <0x0005c000 0x1000>;
@@ -556,11 +609,88 @@
 				reg = <0xef 0x1>;
 				bits = <5 3>;
 			};
+
+			/*
+			 * CPR (Core Power Reduction) fuse corner data, QFPROM
+			 * row 27 (byte offset 0xd8).  The three fuse corners are
+			 * SVS/NORMAL/TURBO; each has a 6-bit initial-voltage field
+			 * (MSB is a sign bit, step 10 mV off the corner ceiling)
+			 * and a 12-bit target quotient, plus a shared 3-bit ring
+			 * oscillator select.
+			 */
+			cpr_init_voltage1: init-voltage1@dc {
+				reg = <0xdc 0x4>;
+				bits = <4 6>;
+			};
+
+			cpr_init_voltage2: init-voltage2@da {
+				reg = <0xda 0x4>;
+				bits = <2 6>;
+			};
+
+			cpr_init_voltage3: init-voltage3@d8 {
+				reg = <0xd8 0x4>;
+				bits = <0 6>;
+			};
+
+			cpr_quotient1: quotient1@dd {
+				reg = <0xdd 0x4>;
+				bits = <2 12>;
+			};
+
+			cpr_quotient2: quotient2@db {
+				reg = <0xdb 0x4>;
+				bits = <0 12>;
+			};
+
+			cpr_quotient3: quotient3@d8 {
+				reg = <0xd8 0x4>;
+				bits = <6 12>;
+			};
+
+			cpr_ring_osc1: ring-osc1@de {
+				reg = <0xde 0x4>;
+				bits = <6 3>;
+			};
+
+			cpr_ring_osc2: ring-osc2@de {
+				reg = <0xde 0x4>;
+				bits = <6 3>;
+			};
+
+			cpr_ring_osc3: ring-osc3@de {
+				reg = <0xde 0x4>;
+				bits = <6 3>;
+			};
 		};
 
 		rpm_msg_ram: sram@60000 {
 			compatible = "qcom,rpm-msg-ram";
 			reg = <0x00060000 0x8000>;
+
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0 0x00060000 0x8000>;
+
+			/*
+			 * Master Stats v2 slices.  Stride 0x1000, record 0x50
+			 * (= sizeof(struct rpm_master_stats), the layout the
+			 * upstream driver reads).  Ground truth is the stock
+			 * HMU05 DTS: qcom,rpm-master-stats@60150 with
+			 * qcom,master-offset = <0x1000> and qcom,masters =
+			 * "APSS", "MPSS", "PRONTO" -> 0x60150/0x61150/0x62150.
+			 */
+			apss_master_stats: sram@150 {
+				reg = <0x150 0x50>;
+			};
+
+			mpss_master_stats: sram@1150 {
+				reg = <0x1150 0x50>;
+			};
+
+			pronto_master_stats: sram@2150 {
+				reg = <0x2150 0x50>;
+			};
 		};
 
 		sram@290000 {
@@ -2083,7 +2213,7 @@
 
 						q6voicedai: dais {
 							compatible = "qcom,q6voice-dais";
-							#sound-dai-cells = <0>;
+							#sound-dai-cells = <1>;
 						};
 					};
 
@@ -2568,6 +2698,52 @@
 			clocks = <&a53pll>, <&gcc GPLL0_VOTE>;
 			clock-names = "pll", "aux";
 			#clock-cells = <0>;
+		};
+
+		/*
+		 * The APCS/L2 SAW is the SPM that owns the PMIC arbiter and drives
+		 * the shared VDD_APC (PM8916 S2) rail.  Unlike the per-CPU SAWs its
+		 * SPM sequences are controlled by PSCI firmware; only the voltage
+		 * register interface is exposed as a regulator.
+		 */
+		apcs_saw: power-manager@b012000 {
+			compatible = "qcom,msm8916-saw2-v3.0-apcs", "qcom,saw2";
+			reg = <0x0b012000 0x1000>;
+
+			apcs_saw_reg: regulator {
+				regulator-min-microvolt = <1050000>;
+				regulator-max-microvolt = <1350000>;
+			};
+		};
+
+		cpr: power-controller@b018000 {
+			compatible = "qcom,msm8916-cpr", "qcom,cpr";
+			reg = <0x0b018000 0x1000>;
+			interrupts = <GIC_SPI 15 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&xo_board>;
+			clock-names = "ref";
+			vdd-apc-supply = <&apcs_saw_reg>;
+			#power-domain-cells = <0>;
+			operating-points-v2 = <&cpr_opp_table>;
+
+			nvmem-cells = <&cpr_init_voltage1>,
+				      <&cpr_init_voltage2>,
+				      <&cpr_init_voltage3>,
+				      <&cpr_quotient1>,
+				      <&cpr_quotient2>,
+				      <&cpr_quotient3>,
+				      <&cpr_ring_osc1>,
+				      <&cpr_ring_osc2>,
+				      <&cpr_ring_osc3>;
+			nvmem-cell-names = "cpr_init_voltage1",
+					   "cpr_init_voltage2",
+					   "cpr_init_voltage3",
+					   "cpr_quotient1",
+					   "cpr_quotient2",
+					   "cpr_quotient3",
+					   "cpr_ring_osc1",
+					   "cpr_ring_osc2",
+					   "cpr_ring_osc3";
 		};
 
 		a53pll: clock@b016000 {

@@ -90,6 +90,11 @@ static int calibrate_8916(struct tsens_priv *priv)
 	int mode, ret;
 
 	ret = tsens_calibrate_nvmem(priv, 3);
+
+	if (ret == -EPROBE_DEFER) {
+		return ret;
+	}
+
 	if (!ret)
 		return 0;
 
